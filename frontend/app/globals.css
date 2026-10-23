@@ -36,6 +36,16 @@
 .global-mobile-menu,.global-mobile-drawer,.mobile-nav-scrim{display:none}
 body:has(.auth-shell) .global-mobile-menu,body:has(.auth-shell) .global-mobile-drawer,body:has(.auth-shell) .mobile-nav-scrim,body:has(.pending-page) .global-mobile-menu,body:has(.pending-page) .global-mobile-drawer,body:has(.pending-page) .mobile-nav-scrim{display:none!important}
 .auth-art{transform:translateY(-2vh)}
+.telegram-guide{margin-top:12px}.guide-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.guide-heading h2{margin:0 0 8px;font-size:24px}.guide-heading .muted{margin:0}.guide-image{display:block;width:100%;max-width:760px;max-height:520px;object-fit:contain;object-position:center;margin:24px auto 18px;border:1px solid var(--line);background:#fff;border-radius:8px}.guide-controls{display:flex;justify-content:flex-end;gap:8px}.guide-controls .primary{width:auto}.guide-controls .secondary{width:auto}
+@media(max-width:900px){.telegram-guide{padding:16px}.guide-heading h2{font-size:20px}.guide-image{max-height:58vh;margin:18px auto 14px}.guide-controls{justify-content:stretch}.guide-controls button{flex:1}.guide-heading .count-badge{white-space:nowrap}}
+.wizard-actions{display:flex;align-items:center;gap:8px}.wizard-actions .primary{width:auto}.wizard-actions .secondary{width:auto}@media(max-width:900px){.wizard-actions{flex-direction:column-reverse;align-items:stretch}.wizard-actions button{width:100%!important}}
+.guide-open{display:inline-flex;align-items:center;text-decoration:none}
+.inline-token{display:grid;gap:10px;margin:0 auto 18px;max-width:760px;padding-top:4px}.inline-token .eyebrow{margin:0}.inline-token .primary{width:100%}
+.inline-token-actions{display:flex;gap:8px}.inline-token-actions .secondary{width:auto}.inline-token-actions .primary{flex:1}
+.token-hint{margin:0;font-size:12px}
+.primary:disabled{background:#c9c6c0!important;color:#f8f7f4!important;cursor:not-allowed;opacity:1}.primary:disabled:hover{background:#c9c6c0!important}
+@media(max-width:900px){.inline-token-actions{flex-direction:row}.inline-token-actions .secondary{flex:0 0 82px}}
+.guide-heading-actions{display:flex;align-items:center;gap:8px}@media(max-width:900px){.guide-heading-actions{flex-direction:column-reverse;align-items:flex-end}.guide-heading-actions .guide-open{font-size:10px;padding:9px}}
 @media(max-width:900px){
   .dashboard-shell>.sidebar{display:none!important}
   .dashboard-main .mobile-menu{display:none}
