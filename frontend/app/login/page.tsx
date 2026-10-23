@@ -42,8 +42,8 @@ export default function LoginPage() {
       <h2>Control room 로그인</h2>
       <p className="muted">허용된 운영자만 감시 설정을 변경할 수 있습니다.</p>
       <form onSubmit={submit}>
-        <label>아이디<input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" required /></label>
-        <label>비밀번호<input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" required /></label>
+        <label>아이디<input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" inputMode="text" required /></label>
+        <label>비밀번호<input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" inputMode="text" required /></label>
         {error && <p className="form-error">{error}</p>}
         <button className="primary full" disabled={loading}>{loading ? "확인 중…" : "로그인"}<span>↗</span></button>
       </form>

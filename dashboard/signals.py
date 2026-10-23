@@ -12,14 +12,14 @@ def create_user_profile(sender, instance, created, **kwargs):
     if created:
         UserProfile.objects.get_or_create(
             user=instance,
-            defaults={"approval_status": UserProfile.ApprovalStatus.APPROVED if instance.is_superuser else UserProfile.ApprovalStatus.PENDING},
+            defaults={"approval_status": UserProfile.ApprovalStatus.APPROVED},
         )
 
 
 def ensure_profile(user):
     profile, _ = UserProfile.objects.get_or_create(
         user=user,
-        defaults={"approval_status": UserProfile.ApprovalStatus.APPROVED if user.is_superuser else UserProfile.ApprovalStatus.PENDING},
+        defaults={"approval_status": UserProfile.ApprovalStatus.APPROVED},
     )
     if user.is_superuser and profile.approval_status != UserProfile.ApprovalStatus.APPROVED:
         profile.approval_status = UserProfile.ApprovalStatus.APPROVED

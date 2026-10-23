@@ -10,6 +10,7 @@ data/*.sqlite3
 data/*.sqlite3-*
 data/django_secret.key
 logs/*.log
+staticfiles/
 frontend/node_modules/
 frontend/.next/
 frontend/.env*

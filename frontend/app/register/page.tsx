@@ -14,7 +14,7 @@ export default function RegisterPage() {
       const response = await fetch("/api/auth/register/", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "가입 신청에 실패했습니다.");
-      router.replace("/pending");
+      router.replace("/login");
     } catch (err) { setError(err instanceof Error ? err.message : "가입 신청에 실패했습니다."); }
     finally { setLoading(false); }
   }

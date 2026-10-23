@@ -10,13 +10,13 @@ from .telegram_service import check_connection, issue_verification
 
 
 class AccountFlowTests(TestCase):
-    def test_registration_starts_pending_and_login_is_blocked(self):
+    def test_registration_is_approved_and_login_is_allowed(self):
         response = self.client.post("/api/auth/register/", data={"username": "member01", "email": "m@example.com", "password": "password123", "password_confirm": "password123"}, content_type="application/json")
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json()["approval_status"], UserProfile.ApprovalStatus.PENDING)
+        self.assertEqual(response.json()["approval_status"], UserProfile.ApprovalStatus.APPROVED)
         response = self.client.post("/api/auth/login/", data={"username": "member01", "password": "password123"}, content_type="application/json")
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.json()["approval_status"], UserProfile.ApprovalStatus.PENDING)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["user"]["approval_status"], UserProfile.ApprovalStatus.APPROVED)
 
     def test_superuser_can_login_and_profile_is_approved(self):
         user = get_user_model().objects.create_superuser("root", "root@example.com", "password123")

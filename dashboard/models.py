@@ -12,7 +12,7 @@ class UserProfile(models.Model):
         SUSPENDED = "SUSPENDED", "정지"
 
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="profile")
-    approval_status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.PENDING)
+    approval_status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.APPROVED)
     notifications_enabled = models.BooleanField(default=True)
     rejection_reason = models.TextField(blank=True, default="")
     notes = models.TextField(blank=True, default="")

@@ -87,7 +87,7 @@ def register_view(request):
     except IntegrityError:
         return JsonResponse({"detail": "회원가입 정보를 저장하지 못했습니다."}, status=400)
     profile = ensure_profile(user)
-    return JsonResponse({"ok": True, "approval_status": profile.approval_status, "message": "가입 신청이 완료되었습니다. 관리자 승인을 기다려주세요."}, status=201)
+    return JsonResponse({"ok": True, "approval_status": profile.approval_status, "message": "회원가입이 완료되었습니다. 바로 로그인할 수 있습니다."}, status=201)
 
 
 @csrf_exempt
