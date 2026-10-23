@@ -84,7 +84,21 @@ docker compose logs --since=10m backend | grep -E "menu check (started|parsed|fa
 ```
 
 Then open the production URL in the browser, confirm the login page, log in with the
-existing operator account, and check the dashboard's next check time and Telegram status.
+existing operator account, check the dashboard's next check time and Telegram status, and
+press `테스트 메시지` once. A successful test must appear in the bot chat before the
+deployment is considered complete.
+
+If the status says `CONNECTED` but the test says the Telegram connection is invalid, inspect
+the server-only environment file first. `DJANGO_SECRET_KEY` must be one complete line, and
+the container must be recreated after changing it:
+
+```bash
+awk '{print NR, length($0), index($0,"=")}' /opt/chromeheart/.env
+docker compose up -d --force-recreate backend frontend
+```
+
+The Telegram token is encrypted in the Django database with this key. A malformed or
+changed key makes the status look connected while token decryption returns an empty value.
 
 ### Deployment notes
 
