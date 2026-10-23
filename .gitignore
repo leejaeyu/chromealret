@@ -12,6 +12,7 @@ data/django_secret.key
 logs/*.log
 staticfiles/
 deploy-*.tar.gz
+frontend/step2_*.png
 frontend/node_modules/
 frontend/.next/
 frontend/.env*
