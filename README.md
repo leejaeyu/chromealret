@@ -63,6 +63,8 @@ Ubuntu 배포 전 확인 사항은 다음과 같습니다.
 - backend 마이그레이션은 컨테이너 시작 때 자동 실행되고 healthcheck가 통과한 뒤 frontend가 시작됩니다.
 - 운영에서는 `DJANGO_DEBUG=0`, 공개 도메인을 `DJANGO_ALLOWED_HOSTS`와 `DJANGO_CSRF_TRUSTED_ORIGINS`에 설정합니다. Secret Key는 `data/django_secret.key`에 자동 생성되므로 `data` 볼륨을 반드시 백업해야 합니다. HTTPS reverse proxy 뒤에서는 `DJANGO_SESSION_COOKIE_SECURE=1`, `DJANGO_CSRF_COOKIE_SECURE=1`, `DJANGO_SECURE_PROXY=1`을 사용합니다.
 
+로컬에서 확인한 뒤 Git 커밋을 만들고 현재 Ubuntu 서버로 배포하는 표준 절차는 [docs/deployment.md](docs/deployment.md)의 `Standard local-to-server workflow`를 따릅니다. 다음에 “서버에 배포해”라고 요청하면 이 절차로 `/opt/chromeheart`를 갱신하고, 서버의 `.env`, `data/`, `logs/`는 보존합니다.
+
 Next.js 대시보드는 로그인, 현재 SHOP 트리, 상품/버튼 그래프 수, 재등장 횟수, 마지막 성공/다음 확인 시각, 일시정지/재개, 수동 확인, Telegram 테스트, 테스트 시나리오, 변경 이력을 제공합니다. Django API 인증은 세션 기반이며 로그인하지 않은 요청은 401을 반환합니다.
 인증된 그래프 원본은 Django `GET /api/graph/`에서 노드·엣지·페이지 요소를 JSON으로 확인할 수 있습니다.
 

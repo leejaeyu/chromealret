@@ -1,5 +1,98 @@
 # Deployment
 
+## Standard local-to-server workflow
+
+The working rule for this project is: develop and verify locally, commit the verified
+changes to Git, then deploy that commit to the existing Ubuntu server. The production
+server is not the place to edit source files.
+
+### 1. Work locally
+
+```powershell
+cd D:\chromeheart
+./start.ps1
+```
+
+Use the local dashboard at `http://127.0.0.1:3001`. Before deploying, verify the feature
+in the browser and run the same checks every time:
+
+```powershell
+pytest -q
+python manage.py check
+Push-Location frontend
+npm run build
+Pop-Location
+```
+
+Do not commit `.env`, anything under `data/` or `logs/`, `frontend/node_modules/`, or
+`frontend/.next/`. The repository ignore rules already exclude them.
+
+### 2. Commit the verified work
+
+```powershell
+git status
+git diff
+git add <changed-files>
+git commit -m "feat: describe the verified change"
+git log -1 --oneline
+```
+
+The current repository uses `main`. There is not yet a GitHub/GitLab `origin`, so the
+current deployment path transfers the local committed tree directly over SSH. When a
+remote is added later, push `main` first and keep the same server-side Compose checks.
+
+### 3. Deploy when the user says “서버에 배포해”
+
+Connect with the saved workstation key:
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\id_rsa" root@130.94.29.233
+```
+
+The target is `/opt/chromeheart`. A deployment transfers source and Docker files, but
+preserves these server-only files:
+
+- `/opt/chromeheart/.env`, host overrides and the Django encryption key
+- `/opt/chromeheart/data/`, admin accounts, Telegram connection, settings, and databases
+- `/opt/chromeheart/logs/`, runtime logs
+
+Never overwrite those paths with the local development `.env` or database. The normal
+server update is:
+
+```bash
+cd /opt/chromeheart
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail=80 backend
+```
+
+The backend migration runs when the container starts. If a deployment changes database
+schema or persistent data, back up `/opt/chromeheart/data/` first and verify the backup
+before restarting the services.
+
+### 4. Verify after deployment
+
+The expected production URL is [http://130.94.29.233:3000/login](http://130.94.29.233:3000/login).
+Check all of the following before calling the deployment complete:
+
+```bash
+cd /opt/chromeheart
+docker compose ps
+curl -fsS http://127.0.0.1:8000/api/health/
+curl -fsSI http://127.0.0.1:3000/login
+docker compose logs --since=10m backend | grep -E "menu check (started|parsed|failed)"
+```
+
+Then open the production URL in the browser, confirm the login page, log in with the
+existing operator account, and check the dashboard's next check time and Telegram status.
+
+### Deployment notes
+
+- The current public binding is frontend `0.0.0.0:3000`; backend stays on `127.0.0.1:8000`.
+- The current server has no HTTPS domain yet. Add Nginx or Caddy with TLS before exposing
+  this to general users.
+- Keep the SSH private key only on the workstation. Do not copy it to the server or image.
+
 ## Windows development
 
 1. Copy `.env.example` to `.env` and set Telegram values if notifications are wanted.
@@ -17,7 +110,7 @@
 From Windows PowerShell, connect with the SSH key configured on the workstation:
 
 ```powershell
-ssh -i "$env:USERPROFILE\\.ssh\\id_rsa" root@130.94.29.233
+ssh -i "$env:USERPROFILE\.ssh\id_rsa" root@130.94.29.233
 ```
 
 The deployed project lives at `/opt/chromeheart`. After connecting, use:
