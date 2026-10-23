@@ -34,6 +34,8 @@
 }
 
 .global-mobile-menu,.global-mobile-drawer,.mobile-nav-scrim{display:none}
+body:has(.auth-shell) .global-mobile-menu,body:has(.auth-shell) .global-mobile-drawer,body:has(.auth-shell) .mobile-nav-scrim,body:has(.pending-page) .global-mobile-menu,body:has(.pending-page) .global-mobile-drawer,body:has(.pending-page) .mobile-nav-scrim{display:none!important}
+.auth-art{transform:translateY(-2vh)}
 @media(max-width:900px){
   .dashboard-shell>.sidebar{display:none!important}
   .dashboard-main .mobile-menu{display:none}
