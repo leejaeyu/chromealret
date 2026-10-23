@@ -1,0 +1,30 @@
+from django.urls import re_path
+from . import api
+
+urlpatterns = [
+    re_path(r"^health/?$", api.health),
+    re_path(r"^auth/login/?$", api.login_view),
+    re_path(r"^auth/register/?$", api.register_view),
+    re_path(r"^auth/logout/?$", api.logout_view),
+    re_path(r"^auth/me/?$", api.me_view),
+    re_path(r"^account/?$", api.account_view),
+    re_path(r"^state/?$", api.state_view),
+    re_path(r"^menus/?$", api.menus_view),
+    re_path(r"^events/?$", api.events_view),
+    re_path(r"^graph/?$", api.graph_view),
+    re_path(r"^check/?$", api.check_view),
+    re_path(r"^pause/?$", api.pause_view),
+    re_path(r"^resume/?$", api.resume_view),
+    re_path(r"^interval/?$", api.interval_view),
+    re_path(r"^page-intervals/?$", api.page_intervals_view),
+    re_path(r"^telegram-test/?$", api.telegram_test_view),
+    re_path(r"^telegram/status/?$", api.telegram_status_view),
+    re_path(r"^telegram/verify-token/?$", api.telegram_verify_token_view),
+    re_path(r"^telegram/issue-code/?$", api.telegram_issue_code_view),
+    re_path(r"^telegram/check-connection/?$", api.telegram_check_connection_view),
+    re_path(r"^telegram/disconnect/?$", api.telegram_disconnect_view),
+    re_path(r"^telegram/test/?$", api.telegram_user_test_view),
+    re_path(r"^notifications/?$", api.notifications_view),
+    re_path(r"^simulate/(?P<scenario>[^/]+)/?$", api.simulate_view),
+    re_path(r"^simulate-all/?$", api.simulate_all_view),
+]

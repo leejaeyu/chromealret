@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+WORKDIR /app
+ARG INSTALL_PLAYWRIGHT=0
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+RUN if [ "$INSTALL_PLAYWRIGHT" = "1" ]; then playwright install --with-deps chromium; fi
+COPY app app
+COPY dashboard dashboard
+COPY django_backend django_backend
+COPY manage.py .
+COPY fixtures fixtures
+COPY docs docs
+COPY .env.example .env.example
+RUN mkdir -p data logs
+ENV PYTHONUNBUFFERED=1 DJANGO_SETTINGS_MODULE=django_backend.settings
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)"
+CMD ["sh", "-c", "python manage.py migrate --noinput && python -m gunicorn django_backend.wsgi:application --bind 0.0.0.0:8000 --workers 1 --timeout 120"]

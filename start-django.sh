@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; fi
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python manage.py migrate
+exec .venv/bin/python -m gunicorn django_backend.wsgi:application --bind "${DJANGO_HOST:-127.0.0.1}:8000" --workers 1

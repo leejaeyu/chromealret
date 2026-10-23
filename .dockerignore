@@ -1,0 +1,16 @@
+.env
+.git
+.gitignore
+.pytest_cache
+.probe
+.venv
+__pycache__
+*.pyc
+data
+logs
+frontend/node_modules
+frontend/.next
+frontend/npm-debug.log*
+node_modules
+*.sqlite3
+*.db

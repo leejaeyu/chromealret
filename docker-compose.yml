@@ -1,0 +1,35 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.django
+      args:
+        INSTALL_PLAYWRIGHT: ${INSTALL_PLAYWRIGHT:-0}
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      DATABASE_PATH: /app/data/monitor.db
+      FIXTURE_PATH: /app/fixtures/baseline.html
+      DJANGO_DATABASE_PATH: /app/data/django.sqlite3
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-1}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-127.0.0.1,localhost}
+      DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      DJANGO_SESSION_COOKIE_SECURE: ${DJANGO_SESSION_COOKIE_SECURE:-0}
+      DJANGO_CSRF_COOKIE_SECURE: ${DJANGO_CSRF_COOKIE_SECURE:-0}
+      DJANGO_SECURE_PROXY: ${DJANGO_SECURE_PROXY:-0}
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      DJANGO_INTERNAL_URL: http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:3000:3000"
