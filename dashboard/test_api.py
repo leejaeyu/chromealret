@@ -31,9 +31,9 @@ class TelegramSecretTests(TestCase):
         self.assertNotIn("example-token", encrypted)
         self.assertEqual(decrypt_token(encrypted), "123456:example-token")
 
-    @patch("dashboard.telegram_service.TelegramNotifier.send_test")
+    @patch("dashboard.telegram_service.TelegramNotifier.send_connected")
     @patch("dashboard.telegram_service._api")
-    def test_plain_start_message_is_accepted_during_confirmation(self, api_mock, send_test_mock):
+    def test_plain_start_message_is_accepted_during_confirmation(self, api_mock, send_connected_mock):
         user = get_user_model().objects.create_user("telegram_member", password="password123")
         UserProfile.objects.filter(user=user).update(approval_status=UserProfile.ApprovalStatus.APPROVED)
         connection = TelegramConnection.objects.create(
@@ -50,4 +50,4 @@ class TelegramSecretTests(TestCase):
         connection.refresh_from_db()
         self.assertEqual(connection.connection_status, TelegramConnection.Status.CONNECTED)
         self.assertEqual(connection.chat_id, "12345")
-        send_test_mock.assert_called_once()
+        send_connected_mock.assert_called_once()

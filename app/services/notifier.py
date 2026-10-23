@@ -63,6 +63,20 @@ class TelegramNotifier:
     def send_test(self) -> None:
         self.send_event({"new": {"name": "TEST MESSAGE", "parent": None, "url": "https://www.chromehearts.com/"}}, test=True)
 
+    def send_connected(self) -> None:
+        if not self.configured:
+            raise RuntimeError("Telegram is not configured")
+        message = ("🖤 Chrome Hearts SHOP Monitor에 연결되었습니다.\n\n"
+                   "이제 공식 SHOP의 메뉴와 상품 변화를 지켜보다가\n"
+                   "새로운 소식이 발견되면 이 채팅으로 알려드릴게요.\n\n"
+                   "✅ 연결 완료\n🔔 실시간 알림 준비 완료\n\n"
+                   "편안하게 기다려주세요. 좋은 소식을 가장 먼저 전해드리겠습니다.")
+        assert self.client is not None
+        response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json={"chat_id": self.chat_id, "text": message, "disable_web_page_preview": True})
+        response.raise_for_status()
+        if not response.json().get("ok"):
+            raise RuntimeError(f"Telegram rejected message: {response.text}")
+
     def close(self) -> None:
         if self.client:
             self.client.close()

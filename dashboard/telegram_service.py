@@ -197,7 +197,7 @@ def check_connection(user) -> dict:
         connection.save()
         test_sent = True
         try:
-            TelegramNotifier(token, connection.chat_id).send_test()
+            TelegramNotifier(token, connection.chat_id).send_connected()
         except Exception as exc:  # connection is valid even if confirmation delivery fails
             test_sent = False
             connection.last_error = str(exc)
