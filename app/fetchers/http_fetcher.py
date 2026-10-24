@@ -11,17 +11,47 @@ class FetchError(RuntimeError):
 
 
 class HttpMenuFetcher:
-    """One reusable HTTP/2-capable client; never bypasses access controls."""
+    """One reusable US-locale HTTP client; never bypasses access controls."""
     URL = "https://www.chromehearts.com/"
+    US_COOKIES = {
+        "esw.location": "US",
+        "esw.currency": "USD",
+        "esw.InternationalUser": "false",
+    }
+    COOKIE_DOMAIN = ".chromehearts.com"
 
     def __init__(self, url: str = URL, client: httpx.Client | None = None) -> None:
         self.url = url
-        self.client = client or httpx.Client(
-            timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=True,
-            headers={"User-Agent": "ChromeHeartsMenuMonitor/1.0 (+authorized monitoring)",
-                     "Accept": "text/html,application/xhtml+xml",
-                     "Accept-Language": "en-US,en;q=0.8"},
-        )
+        if client is None:
+            self.client = httpx.Client(
+                timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=True,
+                headers={"User-Agent": "ChromeHeartsMenuMonitor/1.0 (+authorized monitoring)",
+                         "Accept": "text/html,application/xhtml+xml",
+                         "Accept-Language": "en-US,en;q=0.8"},
+                event_hooks={"response": [self._on_response]},
+            )
+        else:
+            self.client = client
+            # Keep injected clients (tests and callers) on the same locale
+            # policy, including intermediate redirect responses.
+            self.client.event_hooks.setdefault("response", [])
+            if self._on_response not in self.client.event_hooks["response"]:
+                self.client.event_hooks["response"].append(self._on_response)
+        self._enforce_us_cookies()
+
+    def _enforce_us_cookies(self) -> None:
+        """Keep the three locale cookies US even when the site sends Set-Cookie."""
+        for name, value in self.US_COOKIES.items():
+            # Remove host/path variants first. Otherwise a server cookie such
+            # as esw.location=KR for www.chromehearts.com can win over the
+            # broader .chromehearts.com cookie during redirect handling.
+            self.client.cookies.delete(name)
+            self.client.cookies.set(name, value, domain=self.COOKIE_DOMAIN, path="/")
+
+    def _on_response(self, response: httpx.Response) -> None:
+        # httpx invokes response hooks for each response in a redirect chain,
+        # before the next redirected request is sent.
+        self._enforce_us_cookies()
 
     def fetch(self, etag: str | None = None, last_modified: str | None = None) -> FetchResult:
         return self.fetch_url(self.url, etag=etag, last_modified=last_modified)
@@ -33,6 +63,7 @@ class HttpMenuFetcher:
         discovered category/detail pages.  This keeps connection pooling and
         the existing retry/429 handling in one place.
         """
+        self._enforce_us_cookies()
         headers: dict[str, str] = {}
         if etag:
             headers["If-None-Match"] = etag
@@ -42,6 +73,9 @@ class HttpMenuFetcher:
         for attempt in range(3):
             try:
                 response = self.client.get(url, headers=headers)
+                # Also enforce after the final response for callers that use a
+                # custom transport without response hooks.
+                self._enforce_us_cookies()
                 if response.status_code == 304:
                     return FetchResult(304, None, etag, last_modified, True)
                 if response.status_code == 429:
