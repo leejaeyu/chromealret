@@ -42,7 +42,7 @@ export default function LoginPage() {
       <h2>로그인</h2>
       <p className="muted">Chrome Hearts 실시간 SHOP 감시를 시작하세요.</p>
       <form onSubmit={submit}>
-        <label>아이디<input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" inputMode="text" required /></label>
+        <label>이메일<input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" inputMode="email" type="email" required /></label>
         <label>비밀번호<input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" inputMode="text" required /></label>
         {error && <p className="form-error">{error}</p>}
         <button className="primary full" disabled={loading}>{loading ? "확인 중…" : "로그인"}<span>↗</span></button>

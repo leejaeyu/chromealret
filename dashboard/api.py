@@ -71,12 +71,12 @@ def login_view(request):
 @require_http_methods(["POST"])
 def register_view(request):
     data = body(request)
-    username = str(data.get("username", "")).strip()
-    email = str(data.get("email", "")).strip()
+    email = str(data.get("email", "")).strip().lower()
+    username = str(data.get("username", email)).strip() or email
     password = str(data.get("password", ""))
     password_confirm = str(data.get("password_confirm", data.get("passwordConfirm", "")))
-    if len(username) < 3 or len(username) > 150:
-        return JsonResponse({"detail": "아이디는 3자 이상 입력해주세요."}, status=400)
+    if "@" not in email or len(email) > 254:
+        return JsonResponse({"detail": "올바른 이메일을 입력해주세요."}, status=400)
     if len(password) < 8 or password != password_confirm:
         return JsonResponse({"detail": "비밀번호는 8자 이상이며 확인 값과 같아야 합니다."}, status=400)
     User = get_user_model()
