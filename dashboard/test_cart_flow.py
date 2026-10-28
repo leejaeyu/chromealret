@@ -1,7 +1,7 @@
 from django.test import SimpleTestCase
 
 from app.parsers.page_parser import PageParser
-from .cart_service import mask_email
+from .cart_service import _authentication_challenge, _login_form, mask_email
 
 
 class CartFlowParserTests(SimpleTestCase):
@@ -24,3 +24,26 @@ class CartFlowParserTests(SimpleTestCase):
     def test_email_is_masked(self):
         self.assertEqual(mask_email("abigail@gmail.com"), "ab***@gmail.com")
         self.assertEqual(mask_email("a@example.com"), "a***@example.com")
+
+    def test_generic_captcha_script_is_not_treated_as_auth_challenge(self):
+        self.assertIsNone(_authentication_challenge("<script src='/captcha.js'></script>"))
+        self.assertEqual(
+            _authentication_challenge("<div class='g-recaptcha' data-sitekey='key'></div>"),
+            "추가 인증이 필요한 Chrome Hearts 계정입니다.",
+        )
+
+    def test_extracts_current_chrome_hearts_login_form(self):
+        action, fields = _login_form(
+            '<form action="/on/demandware.store/Sites-ChromeHearts-Site/en_US/Account-Login?rurl=1">'
+            '<input type="hidden" name="csrf_token" value="csrf">'
+            '<input name="dwfrm_profile_customer_email">'
+            '<input name="loginPassword">'
+            '</form>',
+            "https://www.chromehearts.com/login",
+        )
+        self.assertEqual(
+            action,
+            "https://www.chromehearts.com/on/demandware.store/Sites-ChromeHearts-Site/en_US/Account-Login?rurl=1",
+        )
+        self.assertEqual(fields["csrf_token"], "csrf")
+        self.assertIn("dwfrm_profile_customer_email", fields)

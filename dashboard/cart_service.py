@@ -7,6 +7,7 @@ import time
 from urllib.parse import urljoin
 
 import httpx
+from bs4 import BeautifulSoup
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 
@@ -20,6 +21,35 @@ from .telegram_service import _api, _lock_for
 logger = logging.getLogger(__name__)
 _account_locks: dict[int, threading.Lock] = {}
 _account_locks_guard = threading.Lock()
+
+
+def _login_form(html: str, page_url: str) -> tuple[str, dict[str, str]] | None:
+    """Return the current store login action and hidden form fields."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    form = soup.find("form", action=lambda value: value and "Account-Login" in value)
+    if not form:
+        return None
+    fields: dict[str, str] = {}
+    for field in form.find_all("input"):
+        name = field.get("name")
+        if name and field.get("type", "text").casefold() != "submit":
+            fields[name] = field.get("value", "")
+    action = urljoin(page_url, form.get("action") or "/login")
+    return action, fields
+
+
+def _authentication_challenge(body: str) -> str | None:
+    """Detect an explicit challenge, not generic captcha library text."""
+    lowered = (body or "").casefold()
+    if any(marker in lowered for marker in ("g-recaptcha", "hcaptcha", "cf-turnstile", "data-sitekey")):
+        return "추가 인증이 필요한 Chrome Hearts 계정입니다."
+    if any(marker in lowered for marker in (
+        "verify you are human", "security check", "one-time password",
+        "verification code", "additional authentication", "two-factor authentication",
+        "two factor authentication",
+    )):
+        return "추가 인증이 필요한 Chrome Hearts 계정입니다."
+    return None
 
 
 def mask_email(email: str) -> str:
@@ -49,17 +79,27 @@ class ChromeHeartsCartService:
         if not email or not password:
             return False, "Chrome Hearts 로그인 세션이 없습니다."
         try:
-            client.get("https://www.chromehearts.com/")
-            response = client.post(
-                "https://www.chromehearts.com/on/demandware.store/Sites-ChromeHearts-Site/en_US/Login-Login",
-                data={"loginEmail": email, "loginPassword": password, "dwfrm_login_username": email, "dwfrm_login_password": password},
-            )
+            login_page = client.get("https://www.chromehearts.com/login")
+            login_page.raise_for_status()
+            form = _login_form(login_page.text, str(login_page.url))
+            if not form:
+                return False, "Chrome Hearts 로그인 화면을 확인하지 못했습니다."
+            action, data = form
+            email_field = next((name for name in data if name.endswith("customer_email")), "loginEmail")
+            password_field = next((name for name in data if "password" in name.casefold()), "loginPassword")
+            data[email_field] = email
+            data[password_field] = password
+            response = client.post(action, data=data, headers={"Referer": str(login_page.url)})
+            response.raise_for_status()
             body = response.text.casefold()
-            if any(token in body for token in ("captcha", "two-factor", "verification code", "additional authentication")):
+            challenge = _authentication_challenge(body)
+            if challenge:
                 account.account_status = ChromeHeartsAccount.Status.NEEDS_AUTH
-                account.last_error = "추가 인증이 필요한 Chrome Hearts 계정입니다."
+                account.last_error = challenge
                 account.save(update_fields=["account_status", "last_error", "updated_at"])
-                return False, account.last_error
+                return False, challenge
+            if _login_form(body, str(response.url)):
+                return False, "Chrome Hearts 로그인에 실패했습니다."
             if response.status_code >= 400 or any(token in body for token in ("invalid password", "login failed", "로그인 실패")):
                 return False, "Chrome Hearts 로그인에 실패했습니다."
             cookies = {cookie.name: cookie.value for cookie in client.cookies.jar}
