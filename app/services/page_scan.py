@@ -7,7 +7,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.database import Repository
-from app.models import MenuItem
+from app.models import MenuItem, ObservedElement
 from app.parsers import PageParseError, PageParser
 
 logger = logging.getLogger(__name__)
@@ -92,12 +92,22 @@ class PageScanService:
             result = self.fetcher.fetch_url(url)
             if result.status_code != 200 or not result.html:
                 return [], []
+            # A SHOP item can point straight at a product detail page.  The
+            # HTTP client follows redirects, so classify the final document
+            # from its resolved .html URL before parsing it.  Without this,
+            # the detail page is treated as a category and its purchase roots
+            # are never promoted to product observations.
+            resolved_url = getattr(result, "final_url", None) or url
+            effective_page_type = page_type
+            if page_type == "CATEGORY" and urlsplit(resolved_url).path.casefold().endswith(".html"):
+                effective_page_type = "PRODUCT"
+                url = resolved_url
             elements = self.parser.scan(result.html, url)
             # A product detail page may contain recommendation links. The
             # purchase areas for the current page are added from validated
             # roots below; recommendation links must not create duplicate
             # discovery events for the same Master Product ID.
-            if page_type == "PRODUCT":
+            if effective_page_type == "PRODUCT":
                 elements = [element for element in elements if element.element_type != "PRODUCT"]
             # Enrich product discovery events from the real detail page so a
             # Telegram cart offer is only sent when name/price/image/options
@@ -136,7 +146,7 @@ class PageScanService:
             # A detail URL can itself contain multiple independent purchase
             # areas and may not have product links in its anchor graph. Add
             # one synthetic product observation per validated product root.
-            if page_type == "PRODUCT":
+            if effective_page_type == "PRODUCT":
                 details = self._product_details_cache.get(url)
                 if details is None:
                     details = self._load_product_details_many(url)
@@ -183,7 +193,7 @@ class PageScanService:
                         merged[element.identity_key] = element
                     elements = list(merged.values())
             events = self.repository.observe_page_elements(
-                url, elements, self.source, self.confirmation_count, page_type=page_type,
+                url, elements, self.source, self.confirmation_count, page_type=effective_page_type,
                 emit_new=emit_new,
                 notify_disappearances=self.notify_disappearances,
             )

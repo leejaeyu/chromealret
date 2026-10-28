@@ -107,3 +107,30 @@ def test_page_scan_emits_one_event_per_product_area_without_same_scan_duplicates
     assert {event["new"]["product"]["master_product_id"] for event in product_events} == {"MASTER-A", "MASTER-B"}
     assert len(product_events) == 2
     repo.close()
+
+
+def test_page_scan_promotes_shop_tab_redirect_to_product_detail(tmp_path: Path):
+    tab_url = "https://example.test/shop-tab"
+    final_url = "https://example.test/product/item-a.html"
+    detail_html = """
+    <main>
+      <div class='product-detail' data-pid='MASTER-A'>
+        <span class='product-metadata' data-pid='MASTER-A' data-name='ITEM A' data-price='$10'></span>
+        <img data-large-img='/images/a.jpg'>
+        <input class='add-to-cart-url' value='/Cart-AddProduct'>
+      </div>
+    </main>
+    """
+
+    class Fetcher:
+        def fetch_url(self, url, **kwargs):
+            return FetchResult(200, detail_html, final_url=final_url)
+
+    repo = Repository(tmp_path / "redirect-detail.db")
+    scanner = PageScanService(Fetcher(), PageParser(), repo, "fixture", category_interval_seconds=None, detail_interval_seconds=None)
+    events = scanner.scan([MenuItem.make("Direct Product", tab_url, None, None, 0, 0)], emit_new=True)
+    product_events = [event for event in events if event["event_type"] == "NEW_PRODUCT"]
+    assert len(product_events) == 1
+    assert product_events[0]["new"]["product"]["master_product_id"] == "MASTER-A"
+    assert product_events[0]["new"]["final_url"] == final_url
+    repo.close()
