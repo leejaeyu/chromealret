@@ -16,7 +16,7 @@ from django.utils import timezone
 from app.services.notifier import TelegramNotifier
 
 from .crypto import decrypt_token, encrypt_token, fingerprint
-from .models import NotificationDelivery, TelegramConnection, UserProfile
+from .models import CartRequest, NotificationDelivery, TelegramConnection, UserProfile
 
 logger = logging.getLogger(__name__)
 _token_locks: dict[str, threading.Lock] = {}
@@ -239,6 +239,19 @@ def _event_key(payload: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _cart_product(payload: dict) -> dict | None:
+    event_type = payload.get("event_type")
+    if event_type not in {"NEW_PRODUCT", "NEW_PRODUCT_PATH", "RESTOCKED"}:
+        return None
+    data = payload.get("new") or {}
+    product = data.get("product")
+    if not isinstance(product, dict):
+        return None
+    if not product.get("url") or not product.get("name") or not product.get("available"):
+        return None
+    return product
+
+
 def fanout_event(payload: dict, test: bool = False) -> int:
     for admin_user in get_user_model().objects.filter(is_superuser=True):
         _sync_legacy_admin_connection(admin_user)
@@ -260,7 +273,25 @@ def fanout_event(payload: dict, test: bool = False) -> int:
         delivery.attempts += 1
         try:
             token = decrypt_token(connection.encrypted_bot_token)
-            TelegramNotifier(token, connection.chat_id).send_event(payload, test=test)
+            notifier = TelegramNotifier(token, connection.chat_id)
+            notifier.send_event(payload, test=test)
+            product = _cart_product(payload)
+            if product and not test:
+                request, created = CartRequest.objects.get_or_create(
+                    user=profile.user,
+                    event_key=key,
+                    defaults={
+                        "connection": connection,
+                        "product_url": product.get("url") or data_url(payload),
+                        "product_id": product.get("product_id", ""),
+                        "product_name": product.get("name", ""),
+                        "price": str(product.get("price", "")),
+                        "image_url": product.get("image_url", ""),
+                        "product_payload": product,
+                    },
+                )
+                if created:
+                    notifier.send_product_offer(product, str(request.callback_nonce))
             delivery.status = NotificationDelivery.Status.SENT
             delivery.sent_at = timezone.now()
             delivery.error = ""
@@ -274,3 +305,8 @@ def fanout_event(payload: dict, test: bool = False) -> int:
             connection.save(update_fields=["last_error", "updated_at"])
         delivery.save()
     return recipients
+
+
+def data_url(payload: dict) -> str:
+    data = payload.get("new") or {}
+    return data.get("href") or data.get("url") or "https://www.chromehearts.com/"

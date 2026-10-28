@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from urllib.parse import urljoin
+
+import httpx
+from django.db import close_old_connections, transaction
+from django.utils import timezone
+
+from app.parsers import PageParser
+from app.services.notifier import TelegramNotifier
+
+from .crypto import decrypt_token, encrypt_token
+from .models import CartRequest, ChromeHeartsAccount, TelegramConnection
+from .telegram_service import _api, _lock_for
+
+logger = logging.getLogger(__name__)
+_account_locks: dict[int, threading.Lock] = {}
+_account_locks_guard = threading.Lock()
+
+
+def mask_email(email: str) -> str:
+    local, sep, domain = (email or "").partition("@")
+    if not sep:
+        return "***"
+    return f"{local[:2]}***@{domain}"
+
+
+class ChromeHeartsCartService:
+    """Read/revalidate product options and add exactly one item to the cart."""
+
+    def _client(self, account: ChromeHeartsAccount) -> httpx.Client:
+        cookies = {}
+        if account.encrypted_cookies:
+            try:
+                cookies = json.loads(decrypt_token(account.encrypted_cookies)) or {}
+            except (TypeError, ValueError):
+                cookies = {}
+        return httpx.Client(timeout=25, follow_redirects=True, cookies=cookies, headers={"User-Agent": "ChromeHeartsMonitor/1.0"})
+
+    def _ensure_session(self, account: ChromeHeartsAccount, client: httpx.Client) -> tuple[bool, str]:
+        if account.encrypted_cookies:
+            return True, ""
+        email = decrypt_token(account.encrypted_email)
+        password = decrypt_token(account.encrypted_password)
+        if not email or not password:
+            return False, "Chrome Hearts 로그인 세션이 없습니다."
+        try:
+            client.get("https://www.chromehearts.com/")
+            response = client.post(
+                "https://www.chromehearts.com/on/demandware.store/Sites-ChromeHearts-Site/en_US/Login-Login",
+                data={"loginEmail": email, "loginPassword": password, "dwfrm_login_username": email, "dwfrm_login_password": password},
+            )
+            body = response.text.casefold()
+            if any(token in body for token in ("captcha", "two-factor", "verification code", "additional authentication")):
+                account.account_status = ChromeHeartsAccount.Status.NEEDS_AUTH
+                account.last_error = "추가 인증이 필요한 Chrome Hearts 계정입니다."
+                account.save(update_fields=["account_status", "last_error", "updated_at"])
+                return False, account.last_error
+            if response.status_code >= 400 or any(token in body for token in ("invalid password", "login failed", "로그인 실패")):
+                return False, "Chrome Hearts 로그인에 실패했습니다."
+            cookies = {cookie.name: cookie.value for cookie in client.cookies.jar}
+            if not cookies:
+                return False, "Chrome Hearts 로그인 세션을 확인하지 못했습니다."
+            account.encrypted_cookies = encrypt_token(json.dumps(cookies))
+            account.account_status = ChromeHeartsAccount.Status.CONNECTED
+            account.last_login_at = timezone.now()
+            account.last_error = ""
+            account.save(update_fields=["encrypted_cookies", "account_status", "last_login_at", "last_error", "updated_at"])
+            return True, ""
+        except httpx.HTTPError:
+            return False, "Chrome Hearts 로그인 요청에 실패했습니다."
+
+    def product_options(self, request: CartRequest) -> dict:
+        """Refresh the product page; callers must use this at button time."""
+        account = ChromeHeartsAccount.objects.filter(user=request.user).first()
+        if not account:
+            return request.product_payload or {}
+        with self._client(account) as client:
+            response = client.get(request.product_url)
+            response.raise_for_status()
+            return PageParser().extract_product_details(response.text, request.product_url)
+
+    def add_to_cart(self, request: CartRequest) -> tuple[bool, str, str]:
+        account = ChromeHeartsAccount.objects.filter(user=request.user).first()
+        if not account:
+            return False, "Chrome Hearts 계정이 연결되지 않았습니다.", ""
+        if account.account_status == ChromeHeartsAccount.Status.NEEDS_AUTH:
+            return False, "추가 인증이 필요한 계정입니다.", ""
+        with _account_locks_guard:
+            lock = _account_locks.setdefault(account.user_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return False, "같은 계정에서 다른 장바구니 작업이 진행 중입니다.", ""
+        try:
+            with self._client(account) as client:
+                authenticated, auth_reason = self._ensure_session(account, client)
+                if not authenticated:
+                    return False, auth_reason, ""
+                product_response = client.get(request.product_url)
+                if "login" in str(product_response.url).casefold():
+                    account.encrypted_cookies = ""
+                    account.save(update_fields=["encrypted_cookies", "updated_at"])
+                    authenticated, auth_reason = self._ensure_session(account, client)
+                    if not authenticated:
+                        return False, auth_reason, ""
+                    product_response = client.get(request.product_url)
+                details = PageParser().extract_product_details(product_response.text, request.product_url)
+                colors = details.get("colors") or []
+                sizes = details.get("sizes") or []
+                color = next((item for item in colors if item.get("value") == request.selected_color_value), None) if request.selected_color_value else (colors[0] if len(colors) == 1 else None)
+                size = next((item for item in sizes if item.get("value") == request.selected_size_value), None)
+                if colors and not color:
+                    return False, "색상 선택을 다시 확인해주세요.", ""
+                if sizes and (not size or not size.get("available")):
+                    return False, "선택한 사이즈가 품절되었습니다.", ""
+                variation_id = ""
+                # Demandware exposes the real variation PID in the variation
+                # response, not in the human-readable S/M/L value. Resolve it
+                # again at click time and only then submit Cart-AddProduct.
+                option_url = (size or color or {}).get("url") or ""
+                if option_url:
+                    variation_response = client.get(option_url)
+                    if variation_response.status_code == 200:
+                        variation = PageParser().extract_product_details(variation_response.text, option_url)
+                        variation_id = variation.get("product_id") or ""
+                variation_id = variation_id or details.get("product_id") or request.product_id
+                if not variation_id:
+                    return False, "상품 옵션을 확인하지 못했습니다.", ""
+                endpoint = details.get("cart_add_url") or urljoin(request.product_url, "/on/demandware.store/Sites-ChromeHearts-Site/en_US/Cart-AddProduct")
+                base_id = details.get("product_id") or request.product_id
+                data = {"pid": variation_id, "quantity": "1"}
+                if color:
+                    data[f"dwvar_{base_id}_colorVal"] = color.get("value")
+                if size:
+                    data[f"dwvar_{base_id}_size"] = size.get("value")
+                response = client.post(endpoint, data=data)
+                if response.status_code >= 400 or not response.text:
+                    return False, "장바구니 요청이 거부되었습니다.", str(variation_id)
+                body = response.text.casefold()
+                if any(token in body for token in ("error", "sold out", "out of stock")) and "success" not in body:
+                    return False, "품절 또는 구매 제한이 확인되었습니다.", str(variation_id)
+                return True, "", str(variation_id)
+        except httpx.HTTPError:
+            account.account_status = ChromeHeartsAccount.Status.SESSION_EXPIRED
+            account.last_error = "Chrome Hearts 세션 확인에 실패했습니다."
+            account.last_checked_at = timezone.now()
+            account.save(update_fields=["account_status", "last_error", "last_checked_at", "updated_at"])
+            return False, "세션이 만료되었거나 Chrome Hearts에 연결할 수 없습니다.", ""
+        finally:
+            lock.release()
+
+
+def _keyboard(items: list[dict], kind: str, request: CartRequest) -> dict:
+    rows = []
+    for index, item in enumerate(items):
+        if not item.get("available", True):
+            continue
+        rows.append({"text": item.get("label") or item.get("value"), "callback_data": f"cart:{kind}:{request.callback_nonce}:{index}"})
+    return {"inline_keyboard": [rows[i:i + 3] for i in range(0, len(rows), 3)] + [[{"text": "❌ 취소", "callback_data": f"cart:cancel:{request.callback_nonce}"}]]}
+
+
+class TelegramCartInteractionService:
+    """Handle callback buttons for every member's own Telegram bot."""
+
+    def _send(self, connection: TelegramConnection, text: str, markup: dict | None = None):
+        token = decrypt_token(connection.encrypted_bot_token)
+        if token:
+            TelegramNotifier(token, connection.chat_id).send_message(text, markup)
+
+    def _answer(self, token: str, query_id: str, text: str = ""):
+        try:
+            _api(token, "answerCallbackQuery", {"callback_query_id": query_id, "text": text, "show_alert": False})
+        except Exception:
+            logger.debug("callback acknowledgement failed", exc_info=True)
+
+    def handle_update(self, connection: TelegramConnection, update: dict) -> None:
+        query = update.get("callback_query") or {}
+        data = str(query.get("data") or "")
+        parts = data.split(":")
+        if len(parts) < 3 or parts[0] != "cart":
+            return
+        token = decrypt_token(connection.encrypted_bot_token)
+        self._answer(token, str(query.get("id") or ""))
+        message = query.get("message") or {}
+        from_user = query.get("from") or {}
+        chat = message.get("chat") or {}
+        if str(chat.get("id")) != str(connection.chat_id) or connection.telegram_user_id != from_user.get("id"):
+            return
+        request = CartRequest.objects.select_related("user").filter(callback_nonce=parts[2], connection=connection, user=connection.user).first()
+        if not request:
+            return
+        action = parts[1]
+        if action == "cancel":
+            with transaction.atomic():
+                request = CartRequest.objects.select_for_update().get(pk=request.pk)
+                if request.status not in {CartRequest.Status.SUCCEEDED, CartRequest.Status.ADDING}:
+                    request.status = CartRequest.Status.CANCELLED
+                    request.completed_at = timezone.now()
+                    request.save(update_fields=["status", "completed_at", "updated_at"])
+            self._send(connection, "❌ 장바구니 추가를 취소했습니다.")
+            return
+        if action == "confirm":
+            self._confirm(connection, request)
+            return
+        if len(parts) != 4 or action not in {"color", "size"}:
+            return
+        try:
+            index = int(parts[3])
+        except ValueError:
+            return
+        self._choose(connection, request, action, index)
+
+    def _confirm(self, connection, request):
+        with transaction.atomic():
+            request = CartRequest.objects.select_for_update().get(pk=request.pk)
+            if request.status != CartRequest.Status.OFFERED:
+                self._send(connection, "이미 처리된 장바구니 요청입니다.")
+                return
+            account = ChromeHeartsAccount.objects.filter(user=request.user).first()
+            if not account:
+                request.status = CartRequest.Status.WAITING_ACCOUNT
+                request.save(update_fields=["status", "updated_at"])
+                self._send(connection, "Chrome Hearts 계정이 연결되어 있지 않습니다.\n웹 설정에서 계정을 먼저 연결해주세요: /account")
+                return
+            try:
+                details = ChromeHeartsCartService().product_options(request) or request.product_payload or {}
+            except Exception:
+                details = request.product_payload or {}
+            request.product_payload = details
+            self._send(connection, f"연결된 Chrome Hearts 계정: {mask_email(decrypt_token(account.encrypted_email))}\n\n이 계정의 장바구니에 상품을 담습니다.\n\n어떤 사이즈를 선택하시겠습니까?")
+            colors = details.get("colors") or []
+            sizes = details.get("sizes") or []
+            if len(colors) > 1:
+                request.status = CartRequest.Status.WAITING_COLOR
+                request.save(update_fields=["status", "updated_at"])
+                self._send(connection, "먼저 색상을 선택해주세요.", _keyboard(colors, "color", request))
+            elif sizes:
+                request.status = CartRequest.Status.WAITING_SIZE
+                request.save(update_fields=["status", "updated_at"])
+                self._send(connection, "어떤 사이즈를 선택하시겠습니까?", _keyboard(sizes, "size", request))
+            else:
+                request.status = CartRequest.Status.FAILED
+                request.error = "선택 가능한 옵션이 없습니다."
+                request.save(update_fields=["status", "error", "updated_at"])
+                self._send(connection, "❌ 선택 가능한 사이즈를 확인하지 못했습니다.")
+
+    def _choose(self, connection, request, action, index):
+        with transaction.atomic():
+            request = CartRequest.objects.select_for_update().get(pk=request.pk)
+            expected = CartRequest.Status.WAITING_COLOR if action == "color" else CartRequest.Status.WAITING_SIZE
+            if request.status != expected:
+                self._send(connection, "이미 처리되었거나 만료된 선택입니다.")
+                return
+            try:
+                refreshed = ChromeHeartsCartService().product_options(request)
+            except Exception:
+                refreshed = request.product_payload
+            if refreshed:
+                request.product_payload = refreshed
+            options = (request.product_payload or {}).get("colors" if action == "color" else "sizes") or []
+            available = [item for item in options if item.get("available", True)]
+            if index >= len(available):
+                self._send(connection, "해당 옵션을 확인하지 못했습니다. 다시 시도해주세요.")
+                return
+            selected = available[index]
+            if action == "color":
+                request.selected_color = selected.get("label", "")
+                request.selected_color_value = selected.get("value", "")
+                request.status = CartRequest.Status.WAITING_SIZE
+                request.save(update_fields=["selected_color", "selected_color_value", "status", "updated_at"])
+                sizes = (request.product_payload or {}).get("sizes") or []
+                self._send(connection, "어떤 사이즈를 선택하시겠습니까?", _keyboard(sizes, "size", request))
+                return
+            request.selected_size = selected.get("label", "")
+            request.selected_size_value = selected.get("value", "")
+            request.status = CartRequest.Status.ADDING
+            request.save(update_fields=["selected_size", "selected_size_value", "status", "updated_at"])
+        ok, reason, variation_id = ChromeHeartsCartService().add_to_cart(request)
+        with transaction.atomic():
+            request = CartRequest.objects.select_for_update().get(pk=request.pk)
+            request.variation_id = variation_id
+            request.status = CartRequest.Status.SUCCEEDED if ok else CartRequest.Status.FAILED
+            request.error = reason
+            request.completed_at = timezone.now()
+            request.save(update_fields=["variation_id", "status", "error", "completed_at", "updated_at"])
+        if ok:
+            self._send(connection, f"✅ 장바구니 추가 완료\n\n계정: {mask_email(decrypt_token(ChromeHeartsAccount.objects.get(user=request.user).encrypted_email))}\n상품: {request.product_name}\n색상: {request.selected_color or '기본'}\n사이즈: {request.selected_size}\n수량: 1\n\nChrome Hearts 장바구니에서 확인할 수 있습니다.", {"inline_keyboard": [[{"text": "🛒 장바구니 확인하기", "url": "https://www.chromehearts.com/cart"}]]})
+        else:
+            self._send(connection, f"❌ 장바구니 추가 실패\n\n상품: {request.product_name}\n사이즈: {request.selected_size}\n\n사유: {reason}")
+
+
+class TelegramCartPoller:
+    def __init__(self, interval: float = 2.0):
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.handler = TelegramCartInteractionService()
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(target=self._run, name="telegram-cart-poller", daemon=True)
+        self.thread.start()
+
+    def shutdown(self):
+        self.stop_event.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3)
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            close_old_connections()
+            try:
+                for connection in TelegramConnection.objects.filter(connection_status=TelegramConnection.Status.CONNECTED).iterator():
+                    token = decrypt_token(connection.encrypted_bot_token)
+                    if not token:
+                        continue
+                    try:
+                        with _lock_for(connection.token_fingerprint or token):
+                            updates = _api(token, "getUpdates", {"offset": connection.update_offset + 1, "timeout": 0, "allowed_updates": ["callback_query"]})
+                        for update in updates:
+                            connection.update_offset = max(connection.update_offset, int(update.get("update_id", 0)))
+                            self.handler.handle_update(connection, update)
+                        if updates:
+                            connection.save(update_fields=["update_offset", "updated_at"])
+                    except Exception:
+                        logger.debug("telegram cart polling failed", exc_info=True)
+            finally:
+                close_old_connections()
+            self.stop_event.wait(self.interval)

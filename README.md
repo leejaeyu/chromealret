@@ -31,6 +31,12 @@ Chrome Hearts 공식 홈페이지의 서버 렌더링 SHOP 내비게이션을 �
 
 기존 `.env`에 `TELEGRAM_BOT_TOKEN`과 `TELEGRAM_CHAT_ID`가 이미 있으면 서버가 이를 슈퍼어드민의 연결 상태로 자동 마이그레이션합니다. 따라서 admin 계정은 설정 화면에서 다시 Token을 입력하지 않고도 `연결됨` 상태로 표시됩니다.
 
+## Telegram 장바구니 2단계 흐름
+
+상품 상세 페이지에서 실제 상품명·가격·이미지·구매 가능한 옵션을 확인한 경우에만 기존 신규 상품 알림 뒤에 별도의 장바구니 제안 메시지를 보냅니다. `✅ 확인`을 누르면 같은 Telegram 연결의 회원 계정을 조회하고, 여러 색상이 있으면 색상부터, 그 다음 최신 재조회 결과의 사이즈를 표시합니다. 사이즈 버튼을 누르는 순간 다시 옵션과 variation ID를 검증한 뒤 수량 1개로 `Cart-AddProduct`만 호출하며 결제·주문 제출은 수행하지 않습니다. 취소·완료·진행 중 상태를 DB에 기록해 중복 클릭으로 여러 개가 담기지 않도록 합니다.
+
+회원별 Chrome Hearts 계정과 세션은 `/account`에서 등록할 수 있습니다. 이메일은 암호화해 보관하고 Telegram에는 일부만 마스킹해 표시합니다. 자동 장바구니를 사용하려면 유효한 로그인 세션 쿠키를 함께 등록해야 하며, 세션 만료나 추가 인증이 감지되면 작업을 중단하고 실패 사유를 알립니다. 새로 추가된 `ChromeHeartsAccount`, `CartRequest` 모델은 `python manage.py migrate`로 생성됩니다. 운영 서버에서 callback을 처리하는 Telegram cart poller가 연결된 회원 Bot별로 실행됩니다.
+
 ## 로컬 시뮬레이션
 
 관리 화면의 테스트 패널은 운영 DB와 분리된 임시 SQLite DB에서 실제 파서, diff 엔진, 저장 로직을 그대로 실행합니다. `pytest -q`로 모든 시나리오를 실행할 수 있습니다. `/api/simulate/new_top` 또는 Telegram `/simulate`도 같은 흐름을 사용합니다. Telegram을 테스트하려면 `.env`에 실제 토큰과 Chat ID를 설정하고 관리 화면의 Telegram 테스트 버튼 또는 `/test`를 사용하세요.

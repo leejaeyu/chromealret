@@ -40,6 +40,7 @@ class PageScanService:
         self._last_category_scan = 0.0
         self._last_detail_scan = 0.0
         self._known_detail_urls: set[str] = set()
+        self._product_details_cache: dict[str, dict] = {}
 
     def scan(self, items: Iterable[MenuItem], emit_new: bool = True) -> list[dict]:
         now = time.monotonic()
@@ -80,6 +81,26 @@ class PageScanService:
             if result.status_code != 200 or not result.html:
                 return [], []
             elements = self.parser.scan(result.html, url)
+            # Enrich product discovery events from the real detail page so a
+            # Telegram cart offer is only sent when name/price/image/options
+            # have actually been confirmed.  Failures are intentionally
+            # non-fatal: the normal LEVEL1-4 alert still works.
+            enriched = []
+            for element in elements:
+                if element.element_type != "PRODUCT" or not element.href:
+                    enriched.append(element)
+                    continue
+                details = self._product_details_cache.get(element.href)
+                if details is None:
+                    details = self._load_product_details(element.href)
+                    self._product_details_cache[element.href] = details or {}
+                if details:
+                    extra = dict(element.payload_extra or {})
+                    extra["product"] = details
+                    enriched.append(replace(element, payload_extra=extra))
+                else:
+                    enriched.append(element)
+            elements = enriched
             reveal_fetcher = getattr(self.fetcher, "fetch_url_with_reveals", None)
             if reveal_fetcher and any(element.action_type == "CONTENT_REVEAL" for element in elements):
                 revealed = reveal_fetcher(url)
@@ -100,3 +121,14 @@ class PageScanService:
             self.repository.mark_page_unknown(url, page_type)
             logger.warning("page scan skipped url=%s error=%s", url, exc)
             return [], []
+
+    def _load_product_details(self, url: str) -> dict | None:
+        try:
+            result = self.fetcher.fetch_url(url)
+            if result.status_code != 200 or not result.html:
+                return None
+            details = self.parser.extract_product_details(result.html, url)
+            return details if details.get("name") and details.get("available") else None
+        except Exception as exc:
+            logger.debug("product detail enrichment skipped url=%s error=%s", url, exc)
+            return None

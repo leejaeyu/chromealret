@@ -8,6 +8,7 @@ urlpatterns = [
     re_path(r"^auth/logout/?$", api.logout_view),
     re_path(r"^auth/me/?$", api.me_view),
     re_path(r"^account/?$", api.account_view),
+    re_path(r"^chrome-hearts/account/?$", api.chrome_hearts_account_view),
     re_path(r"^state/?$", api.state_view),
     re_path(r"^menus/?$", api.menus_view),
     re_path(r"^events/?$", api.events_view),

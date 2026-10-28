@@ -11,7 +11,9 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from .runtime import get_runtime
-from .models import NotificationDelivery, TelegramConnection, UserProfile
+from .models import ChromeHeartsAccount, NotificationDelivery, TelegramConnection, UserProfile
+from .crypto import encrypt_token, fingerprint, decrypt_token
+from .cart_service import mask_email
 from .signals import ensure_profile
 from .settings_service import set_runtime_setting
 from .telegram_service import check_connection, disconnect, issue_verification, send_user_test, status_for, verify_token
@@ -263,7 +265,41 @@ def notifications_view(request):
 @api_auth
 def account_view(request):
     profile = ensure_profile(request.user)
-    return JsonResponse({"username": request.user.get_username(), "email": request.user.email, "approval_status": profile.approval_status, "notifications_enabled": profile.notifications_enabled})
+    account = ChromeHeartsAccount.objects.filter(user=request.user).first()
+    chrome = None
+    if account:
+        chrome = {"connected": account.account_status == ChromeHeartsAccount.Status.CONNECTED, "status": account.account_status, "email": mask_email(decrypt_token(account.encrypted_email))}
+    return JsonResponse({"username": request.user.get_username(), "email": request.user.email, "approval_status": profile.approval_status, "notifications_enabled": profile.notifications_enabled, "chrome_hearts": chrome})
+
+
+@csrf_exempt
+@api_approved
+@require_http_methods(["GET", "POST", "DELETE"])
+def chrome_hearts_account_view(request):
+    account = ChromeHeartsAccount.objects.filter(user=request.user).first()
+    if request.method == "GET":
+        return JsonResponse({"connected": bool(account and account.account_status == ChromeHeartsAccount.Status.CONNECTED), "status": account.account_status if account else "NOT_CONFIGURED", "email": mask_email(decrypt_token(account.encrypted_email)) if account else ""})
+    if request.method == "DELETE":
+        if account:
+            account.delete()
+        return JsonResponse({"ok": True})
+    data = body(request)
+    email = str(data.get("email", "")).strip().lower()
+    password = str(data.get("password", ""))
+    cookies = data.get("cookies") or {}
+    if "@" not in email or not password:
+        return JsonResponse({"detail": "Chrome Hearts 이메일과 비밀번호를 입력해주세요."}, status=400)
+    if not isinstance(cookies, dict):
+        return JsonResponse({"detail": "세션 쿠키 형식이 올바르지 않습니다."}, status=400)
+    account, _ = ChromeHeartsAccount.objects.get_or_create(user=request.user)
+    account.encrypted_email = encrypt_token(email)
+    account.encrypted_password = encrypt_token(password)
+    account.encrypted_cookies = encrypt_token(json.dumps(cookies)) if cookies else ""
+    account.email_fingerprint = fingerprint(email)
+    account.account_status = ChromeHeartsAccount.Status.CONNECTED if cookies else ChromeHeartsAccount.Status.SESSION_EXPIRED
+    account.last_error = "" if cookies else "로그인 세션 쿠키를 등록해야 자동 장바구니를 사용할 수 있습니다."
+    account.save()
+    return JsonResponse({"ok": True, "connected": bool(cookies), "status": account.account_status, "email": mask_email(email)})
 
 
 @csrf_exempt

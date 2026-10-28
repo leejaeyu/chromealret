@@ -17,6 +17,7 @@ from app.services.scheduler import MonitorScheduler
 from app.testsimulator import Simulator
 from app.telegram import TelegramCommandBot
 from .telegram_service import fanout_event
+from .cart_service import TelegramCartPoller
 from .settings_service import ensure_defaults, load_runtime_settings
 
 
@@ -83,10 +84,13 @@ class MonitorRuntime:
         self.scheduler = MonitorScheduler(self.monitor)
         self.simulator = Simulator(self.settings.fixture_path.parent, self.notifier)
         self.bot = TelegramCommandBot(self.settings.telegram_bot_token, self.settings.telegram_allowed_chat_id, self.monitor, self.simulator, self.scheduler)
+        self.cart_poller = TelegramCartPoller()
+        self.cart_poller.start()
         if os.getenv("LEGACY_TELEGRAM_COMMANDS", "0") == "1":
             self.bot.start()
 
     def shutdown(self):
+        self.cart_poller.shutdown()
         self.scheduler.shutdown()
         self.repository.close()
 

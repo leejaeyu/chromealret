@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import json
 from zoneinfo import ZoneInfo
 import httpx
 
@@ -54,11 +55,60 @@ class TelegramNotifier:
                        f"📁 위치: {location}\n🕒 발견 시간: {now}\n\n"
                        f"🔗 해당 카테고리 바로가기\n{data.get('url') or '링크 없음'}")
         assert self.client is not None
-        response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json={"chat_id": self.chat_id, "text": message, "disable_web_page_preview": True})
-        response.raise_for_status()
-        if not response.json().get("ok"):
-            raise RuntimeError(f"Telegram rejected message: {response.text}")
+        self.send_message(message)
         logger.info("telegram notification sent chat_id=%s test=%s", self.chat_id, test)
+
+    def send_message(self, text: str, reply_markup: dict | None = None) -> dict:
+        if not self.configured:
+            raise RuntimeError("Telegram is not configured")
+        payload = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        assert self.client is not None
+        response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=payload)
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram rejected message: {response.text}")
+        return data.get("result") or {}
+
+    def send_photo(self, image_url: str, caption: str, reply_markup: dict | None = None) -> dict:
+        """Try Telegram's remote URL path, then upload bytes, then text."""
+        if not self.configured:
+            raise RuntimeError("Telegram is not configured")
+        markup = json.dumps(reply_markup, ensure_ascii=False) if reply_markup else None
+        assert self.client is not None
+        if image_url:
+            try:
+                response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendPhoto", data={"chat_id": self.chat_id, "photo": image_url, "caption": caption, "reply_markup": markup} if markup else {"chat_id": self.chat_id, "photo": image_url, "caption": caption})
+                response.raise_for_status()
+                data = response.json()
+                if data.get("ok"):
+                    return data.get("result") or {}
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                pass
+            try:
+                image = self.client.get(image_url).content
+                response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendPhoto", data={"chat_id": self.chat_id, "caption": caption, **({"reply_markup": markup} if markup else {})}, files={"photo": ("product.jpg", image, "image/jpeg")})
+                response.raise_for_status()
+                data = response.json()
+                if data.get("ok"):
+                    return data.get("result") or {}
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                pass
+        return self.send_message(caption, reply_markup=reply_markup)
+
+    def send_product_offer(self, product: dict, request_id: str) -> dict:
+        name = product.get("name") or "Chrome Hearts 상품"
+        price = product.get("price") or "확인 중"
+        url = product.get("url") or ""
+        caption = (f"🛍️ Chrome Hearts 신규 상품\n\n상품명: {name}\n가격: {price}\n링크: {url}\n\n"
+                   "이 상품을 Chrome Hearts 장바구니에 담으시겠습니까?")
+        keyboard = {"inline_keyboard": [[
+            {"text": "✅ 확인", "callback_data": f"cart:confirm:{request_id}"},
+            {"text": "❌ 취소", "callback_data": f"cart:cancel:{request_id}"},
+        ]]}
+        return self.send_photo(product.get("image_url") or "", caption, keyboard)
 
     def send_test(self) -> None:
         self.send_event({"new": {"name": "TEST MESSAGE", "parent": None, "url": "https://www.chromehearts.com/"}}, test=True)

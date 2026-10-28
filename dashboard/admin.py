@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import MonitorSetting, NotificationDelivery, TelegramConnection, UserProfile
+from .models import CartRequest, ChromeHeartsAccount, MonitorSetting, NotificationDelivery, TelegramConnection, UserProfile
 
 
 @admin.action(description="선택한 회원 승인")
@@ -37,6 +37,22 @@ class TelegramConnectionAdmin(admin.ModelAdmin):
     list_filter = ("connection_status",)
     search_fields = ("user__username", "bot_username", "chat_id")
     exclude = ("encrypted_bot_token", "verification_code_hash")
+
+
+@admin.register(ChromeHeartsAccount)
+class ChromeHeartsAccountAdmin(admin.ModelAdmin):
+    list_display = ("user", "account_status", "last_login_at", "last_checked_at", "updated_at")
+    list_filter = ("account_status",)
+    search_fields = ("user__username", "user__email", "email_fingerprint")
+    exclude = ("encrypted_email", "encrypted_password", "encrypted_cookies")
+
+
+@admin.register(CartRequest)
+class CartRequestAdmin(admin.ModelAdmin):
+    list_display = ("user", "product_name", "status", "selected_color", "selected_size", "created_at", "completed_at")
+    list_filter = ("status",)
+    search_fields = ("user__username", "product_name", "product_id", "error")
+    readonly_fields = ("callback_nonce", "product_payload", "created_at", "updated_at", "completed_at")
 
 
 @admin.register(NotificationDelivery)

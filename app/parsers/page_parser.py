@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import json
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
@@ -66,6 +67,80 @@ class PageParser:
         if not elements and not soup.find(["main", "section", "article"]):
             raise PageParseError("page has no trustworthy content container")
         return elements
+
+    def extract_product_details(self, html: str, page_url: str) -> dict:
+        """Extract product/option data used by the Telegram cart flow.
+
+        This deliberately remains a read-only HTML parser.  Variation IDs are
+        resolved later, immediately before the cart request, so stale buttons
+        cannot add a sold-out option.
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        metadata = soup.select_one(".product-metadata[data-pid]") or soup.select_one("[data-pid][data-name]")
+        product_id = (metadata.get("data-pid") if metadata else "") or ""
+        name = (metadata.get("data-name") if metadata else "") or ""
+        price = (metadata.get("data-price") if metadata else "") or ""
+        image_url = ""
+        image = soup.select_one("img[data-large-img], .product-detail img")
+        if image:
+            image_url = image.get("data-large-img") or image.get("src") or ""
+        cart_url = ""
+        cart_input = soup.select_one("input.add-to-cart-url")
+        if cart_input:
+            cart_url = self._resolve_url(page_url, cart_input.get("value")) or ""
+
+        json_product = {}
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                value = json.loads(script.get_text(strip=True))
+            except (TypeError, ValueError):
+                continue
+            values = value if isinstance(value, list) else [value]
+            for candidate in values:
+                if isinstance(candidate, dict) and (candidate.get("@type") == "Product" or "offers" in candidate):
+                    json_product = candidate
+                    break
+            if json_product:
+                break
+        name = name or str(json_product.get("name") or "").strip()
+        product_id = product_id or str(json_product.get("sku") or "").strip()
+        offers = json_product.get("offers") or {}
+        if isinstance(offers, list):
+            offers = offers[0] if offers else {}
+        price = price or str(offers.get("price") or "").strip()
+        if not image_url and json_product.get("image"):
+            image_url = json_product["image"][0] if isinstance(json_product["image"], list) else str(json_product["image"])
+        availability = str(offers.get("availability") or "").casefold()
+        available = availability not in {"", "http://schema.org/soldout", "https://schema.org/soldout"}
+        if not availability:
+            available = bool(soup.select("button.swatch-attribute, .add-to-cart-url"))
+
+        def options(selector: str, value_attr: str = "data-url") -> list[dict]:
+            result = []
+            for button in soup.select(selector):
+                label = " ".join(button.get_text(" ", strip=True).split())
+                value = button.get(value_attr) or button.get("data-value") or label
+                url = self._resolve_url(page_url, button.get("data-url")) or ""
+                disabled = button.has_attr("disabled") or any("disabled" in c.casefold() or "unavailable" in c.casefold() for c in button.get("class", []))
+                if label or value:
+                    result.append({"label": label or str(value), "value": str(value), "url": url, "available": not disabled})
+            return result
+
+        colors = options("button.swatch-attribute.colorVal-attribute, button.swatch-attribute.color-attribute")
+        sizes = options("button.swatch-attribute.size-attribute")
+        return {
+            "product_id": product_id,
+            "name": name,
+            "price": price,
+            "currency": "USD",
+            "image_url": self._resolve_url(page_url, image_url) or image_url,
+            "url": canonical_url(page_url),
+            "cart_add_url": cart_url,
+            "cart_url": "https://www.chromehearts.com/cart",
+            "colors": colors,
+            "sizes": sizes,
+            "available": available,
+        }
 
     def _resolve_url(self, page_url: str, raw: str | None) -> str | None:
         if not raw:

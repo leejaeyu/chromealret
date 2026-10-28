@@ -150,3 +150,12 @@ For a non-Docker Linux host, run `bash start.sh` under systemd or another proces
 ## Django + Next.js control room
 
 Create the first operator account with `python manage.py migrate` followed by `python manage.py createsuperuser`. Start Django with `bash start-django.sh` (or `./start-django.ps1` on Windows), then start the frontend with `cd frontend && npm install && npm run dev`. Open `http://localhost:3000`. Next.js proxies `/api/*` to Django, so session cookies and API calls work without exposing the backend publicly.
+
+### Telegram cart flow worker
+
+`dashboard.0003` and `dashboard.0004` create the per-member Chrome Hearts account,
+cart-request state, and Telegram update offset. Compose runs migrations before the
+backend starts. The backend process also starts a daemon cart poller that reads only
+callback updates for connected member bots. Preserve `data/django.sqlite3` and
+`data/django_secret.key` across deployments; replacing either will disconnect or
+make stored Telegram/Chrome Hearts secrets undecryptable.
