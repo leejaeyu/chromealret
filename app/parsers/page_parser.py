@@ -119,7 +119,10 @@ class PageParser:
             result = []
             for button in soup.select(selector):
                 label = " ".join(button.get_text(" ", strip=True).split())
-                value = button.get(value_attr) or button.get("data-value") or label
+                aria_label = " ".join(str(button.get("aria-label") or "").split())
+                if not label or label.casefold() == "selected":
+                    label = re.sub(r"^select\s+(?:color|size)\s+", "", aria_label, flags=re.IGNORECASE).strip() or label
+                value = button.get("data-value") or button.get("aria-describedby") or button.get(value_attr) or label
                 url = self._resolve_url(page_url, button.get("data-url")) or ""
                 disabled = button.has_attr("disabled") or any("disabled" in c.casefold() or "unavailable" in c.casefold() for c in button.get("class", []))
                 if label or value:

@@ -1,7 +1,7 @@
 from django.test import SimpleTestCase
 
 from app.parsers.page_parser import PageParser
-from .cart_service import _authentication_challenge, _login_form, mask_email
+from .cart_service import _authentication_challenge, _cart_contains_product, _login_form, _variation_id, mask_email
 
 
 class CartFlowParserTests(SimpleTestCase):
@@ -20,6 +20,28 @@ class CartFlowParserTests(SimpleTestCase):
         self.assertEqual(product["colors"][0]["value"], "BLK")
         self.assertEqual(product["sizes"][0]["label"], "M")
         self.assertEqual(product["image_url"], "https://www.chromehearts.com/images/item.jpg")
+
+    def test_extracts_variation_codes_from_chrome_hearts_buttons(self):
+        product = PageParser().extract_product_details(
+            '<div class="product-metadata" data-pid="SKU-1" data-name="ITEM"></div>'
+            '<button class="swatch-attribute colorVal-attribute" aria-label="Select Color Black / White" '
+            'aria-describedby="WNB" data-url="/variation?color=WNB">selected</button>'
+            '<button class="swatch-attribute size-attribute" aria-label="Select Size M" '
+            'aria-describedby="MED" data-url="/variation?size=MED">M</button>',
+            "https://www.chromehearts.com/item/SKU-1.html",
+        )
+        self.assertEqual(product["colors"][0]["label"], "Black / White")
+        self.assertEqual(product["colors"][0]["value"], "WNB")
+        self.assertEqual(product["sizes"][0]["value"], "MED")
+
+    def test_verifies_variation_and_cart_contents(self):
+        class Response:
+            def json(self):
+                return {"product": {"id": "SKU-1-MED"}}
+
+        self.assertEqual(_variation_id(Response()), "SKU-1-MED")
+        self.assertTrue(_cart_contains_product("<div class='line-item'>SKU-1-MED ITEM</div>", "SKU-1-MED", "SKU-1", "ITEM"))
+        self.assertFalse(_cart_contains_product("<div class='cart-empty'>Your shopping bag is empty</div>", "SKU-1-MED", "SKU-1", "ITEM"))
 
     def test_email_is_masked(self):
         self.assertEqual(mask_email("abigail@gmail.com"), "ab***@gmail.com")

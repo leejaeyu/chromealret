@@ -52,6 +52,30 @@ def _authentication_challenge(body: str) -> str | None:
     return None
 
 
+def _variation_id(response: httpx.Response, fallback: str = "") -> str:
+    """Extract the selected SKU from Demandware's JSON variation response."""
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        product = payload.get("product")
+        if isinstance(product, dict) and product.get("id"):
+            return str(product["id"])
+        if payload.get("id"):
+            return str(payload["id"])
+    return fallback
+
+
+def _cart_contains_product(html: str, variation_id: str, product_id: str, name: str) -> bool:
+    """Confirm that the cart page contains the item just submitted."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    if soup.select_one(".cart-empty"):
+        return False
+    body = soup.get_text(" ", strip=True).casefold()
+    return any(value and value.casefold() in body for value in (variation_id, product_id, name))
+
+
 def mask_email(email: str) -> str:
     local, sep, domain = (email or "").partition("@")
     if not sep:
@@ -164,8 +188,10 @@ class ChromeHeartsCartService:
                 if option_url:
                     variation_response = client.get(option_url)
                     if variation_response.status_code == 200:
-                        variation = PageParser().extract_product_details(variation_response.text, option_url)
-                        variation_id = variation.get("product_id") or ""
+                        variation_id = _variation_id(variation_response)
+                        if not variation_id:
+                            variation = PageParser().extract_product_details(variation_response.text, option_url)
+                            variation_id = variation.get("product_id") or ""
                 variation_id = variation_id or details.get("product_id") or request.product_id
                 if not variation_id:
                     return False, "상품 옵션을 확인하지 못했습니다.", ""
@@ -182,6 +208,10 @@ class ChromeHeartsCartService:
                 body = response.text.casefold()
                 if any(token in body for token in ("error", "sold out", "out of stock")) and "success" not in body:
                     return False, "품절 또는 구매 제한이 확인되었습니다.", str(variation_id)
+                cart_response = client.get(details.get("cart_url") or "https://www.chromehearts.com/cart")
+                cart_response.raise_for_status()
+                if not _cart_contains_product(cart_response.text, str(variation_id), str(base_id), str(details.get("name") or request.product_name)):
+                    return False, "장바구니에서 추가 결과를 확인하지 못했습니다.", str(variation_id)
                 return True, "", str(variation_id)
         except httpx.HTTPError:
             account.account_status = ChromeHeartsAccount.Status.SESSION_EXPIRED
