@@ -106,6 +106,8 @@ def test_page_scan_emits_one_event_per_product_area_without_same_scan_duplicates
     product_events = [event for event in events if event["event_type"] == "NEW_PRODUCT"]
     assert {event["new"]["product"]["master_product_id"] for event in product_events} == {"MASTER-A", "MASTER-B"}
     assert len(product_events) == 2
+    assert {event["new"]["page_kind"] for event in product_events} == {"LIST"}
+    assert {event["new"]["list_count"] for event in product_events} == {2}
     repo.close()
 
 
@@ -133,4 +135,5 @@ def test_page_scan_promotes_shop_tab_redirect_to_product_detail(tmp_path: Path):
     assert len(product_events) == 1
     assert product_events[0]["new"]["product"]["master_product_id"] == "MASTER-A"
     assert product_events[0]["new"]["final_url"] == final_url
+    assert product_events[0]["new"]["page_kind"] == "DETAIL"
     repo.close()

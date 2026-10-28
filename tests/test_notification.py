@@ -70,3 +70,16 @@ def test_each_product_gets_its_own_short_cart_offer():
         assert product["name"] in payload["text"]
         assert product["url"] not in payload["text"]
         assert payload["reply_markup"]["inline_keyboard"][0][0]["text"] == "🔎 상품 보기"
+
+
+def test_product_alert_names_listing_or_detail_page_kind():
+    client = FakeClient()
+    notifier = TelegramNotifier("token", "123", client)
+    notifier.send_event({"event_type": "NEW_PRODUCT", "new": {
+        "text": "ITEM A", "page_kind": "LIST", "list_index": 1, "list_count": 2,
+    }})
+    notifier.send_event({"event_type": "NEW_PRODUCT", "new": {
+        "text": "ITEM B", "page_kind": "DETAIL",
+    }})
+    assert "상품 목록 (1/2)" in client.calls[0][1]["text"]
+    assert "상품 상세페이지" in client.calls[1][1]["text"]

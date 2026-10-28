@@ -99,9 +99,12 @@ class PageScanService:
             # are never promoted to product observations.
             resolved_url = getattr(result, "final_url", None) or url
             effective_page_type = page_type
-            if page_type == "CATEGORY" and urlsplit(resolved_url).path.casefold().endswith(".html"):
+            page_kind = self.parser.classify_page(result.html, resolved_url)
+            if page_type == "CATEGORY" and page_kind == "DETAIL":
                 effective_page_type = "PRODUCT"
                 url = resolved_url
+            elif effective_page_type == "PRODUCT":
+                page_kind = "DETAIL"
             elements = self.parser.scan(result.html, url)
             # A product detail page may contain recommendation links. The
             # purchase areas for the current page are added from validated
@@ -131,6 +134,7 @@ class PageScanService:
                         extra["master_product_id"] = master_id
                         extra["discovered_href"] = element.href
                         extra["final_url"] = final_url
+                        extra["page_kind"] = page_kind
                         self._scan_product_keys.add(master_id)
                         self._known_product_ids.add(master_id)
                         enriched.append(replace(
@@ -143,6 +147,25 @@ class PageScanService:
                 else:
                     enriched.append(element)
             elements = enriched
+            product_elements = [element for element in elements if element.element_type == "PRODUCT"]
+            if page_kind == "LIST" and product_elements:
+                unique_product_keys: dict[str, int] = {}
+                for element in product_elements:
+                    product = (element.payload_extra or {}).get("product") or {}
+                    key = str((element.payload_extra or {}).get("master_product_id") or
+                              product.get("master_product_id") or product.get("product_id") or element.href or element.identity_key)
+                    unique_product_keys.setdefault(key, len(unique_product_keys) + 1)
+                total_products = len(unique_product_keys)
+                for index, element in enumerate(elements):
+                    if element.element_type != "PRODUCT":
+                        continue
+                    product = (element.payload_extra or {}).get("product") or {}
+                    key = str((element.payload_extra or {}).get("master_product_id") or
+                              product.get("master_product_id") or product.get("product_id") or element.href or element.identity_key)
+                    extra = dict(element.payload_extra or {})
+                    extra["list_index"] = unique_product_keys[key]
+                    extra["list_count"] = total_products
+                    elements[index] = replace(element, payload_extra=extra)
             # A detail URL can itself contain multiple independent purchase
             # areas and may not have product links in its anchor graph. Add
             # one synthetic product observation per validated product root.
@@ -180,6 +203,7 @@ class PageScanService:
                             "master_product_id": master_id,
                             "discovered_href": url,
                             "final_url": final_url,
+                            "page_kind": page_kind,
                         },
                     ))
             reveal_fetcher = getattr(self.fetcher, "fetch_url_with_reveals", None)

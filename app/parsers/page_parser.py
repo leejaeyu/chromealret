@@ -19,6 +19,21 @@ class PageParseError(ValueError):
 class PageParser:
     """Extract stable, read-only page graph elements without relying on CSS IDs."""
 
+    def classify_page(self, html: str, page_url: str) -> str:
+        """Classify a discovered SHOP destination before product notifications.
+
+        A tab can land on a product detail page or on a product listing.  The
+        DOM is the source of truth, with the ``.html`` URL as a fallback for
+        redirects where the server has rendered a detail document without a
+        product link graph.
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        if urlsplit(page_url).path.casefold().endswith(".html") or soup.select_one(".product-detail[data-pid]"):
+            return "DETAIL"
+        if soup.select_one(".product[data-pid], .product-tile, .product-card, a.pdp-link-image"):
+            return "LIST"
+        return "PAGE"
+
     def scan(self, html: str, page_url: str) -> list[ObservedElement]:
         if not html or not html.strip():
             raise PageParseError("empty page HTML")

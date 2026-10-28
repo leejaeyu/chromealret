@@ -29,9 +29,18 @@ class TelegramNotifier:
         prefix = "[TEST] " if test else ""
         if event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH"}:
             title = "🔥" if event_type == "NEW_PRODUCT_PATH" else "🆕"
+            page_kind = data.get("page_kind") or ((data.get("product") or {}).get("page_kind") if isinstance(data.get("product"), dict) else "")
+            if page_kind == "LIST":
+                position = data.get("list_index")
+                total = data.get("list_count")
+                page_label = f"상품 목록 ({position}/{total})" if position and total else "상품 목록"
+            elif page_kind == "DETAIL":
+                page_label = "상품 상세페이지"
+            else:
+                page_label = "상품 페이지"
             message = (f"{title} {prefix}CHROME HEARTS 새로운 상품 발견!\n\n"
                        f"상품명: {data.get('text') or data.get('name', 'Unknown')}\n"
-                       f"발견 경로: {location}\n이벤트: {event_type}\n🕒 발견 시간: {now}\n\n"
+                       f"발견 유형: {page_label}\n발견 경로: {location}\n이벤트: {event_type}\n🕒 발견 시간: {now}\n\n"
                        "상품 상세 정보와 장바구니 추가 버튼을 이어서 보내드립니다.")
         elif event_type in {"NEW_BUTTON", "BUTTON_REAPPEARED"}:
             verb = "재등장" if event_type == "BUTTON_REAPPEARED" else "신규"
