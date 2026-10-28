@@ -205,14 +205,14 @@ class ChromeHeartsCartService:
                 response = client.post(endpoint, data=data)
                 if response.status_code >= 400 or not response.text:
                     return False, "장바구니 요청이 거부되었습니다.", str(variation_id)
-                body = response.text.casefold()
-                if any(token in body for token in ("error", "sold out", "out of stock")) and "success" not in body:
-                    return False, "품절 또는 구매 제한이 확인되었습니다.", str(variation_id)
                 cart_response = client.get(details.get("cart_url") or "https://www.chromehearts.com/cart")
                 cart_response.raise_for_status()
-                if not _cart_contains_product(cart_response.text, str(variation_id), str(base_id), str(details.get("name") or request.product_name)):
-                    return False, "장바구니에서 추가 결과를 확인하지 못했습니다.", str(variation_id)
-                return True, "", str(variation_id)
+                if _cart_contains_product(cart_response.text, str(variation_id), str(base_id), str(details.get("name") or request.product_name)):
+                    return True, "", str(variation_id)
+                body = response.text.casefold()
+                if any(token in body for token in ("sold out", "out of stock", "purchase limit")):
+                    return False, "품절 또는 구매 제한이 확인되었습니다.", str(variation_id)
+                return False, "장바구니에서 추가 결과를 확인하지 못했습니다.", str(variation_id)
         except httpx.HTTPError:
             account.account_status = ChromeHeartsAccount.Status.SESSION_EXPIRED
             account.last_error = "Chrome Hearts 세션 확인에 실패했습니다."
