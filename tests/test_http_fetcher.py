@@ -37,6 +37,7 @@ def test_http_fetcher_forces_us_cookies_through_redirects_and_set_cookie():
     result = fetcher.fetch()
 
     assert result.status_code == 200
+    assert result.final_url == "https://www.chromehearts.com/shop"
     assert len(requests) == 2
     for request in requests:
         assert _cookie_header(request) == HttpMenuFetcher.US_COOKIES

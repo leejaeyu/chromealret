@@ -241,7 +241,10 @@ def _event_key(payload: dict) -> str:
 
 def _cart_product(payload: dict) -> dict | None:
     event_type = payload.get("event_type")
-    if event_type not in {"NEW_PRODUCT", "NEW_PRODUCT_PATH", "RESTOCKED"}:
+    # NEW_PRODUCT_PATH is a navigation-path event for an already observed
+    # product. It still gets the existing first alert, but must not create a
+    # second cart-offer message for the same Master Product ID.
+    if event_type not in {"NEW_PRODUCT", "RESTOCKED"}:
         return None
     data = payload.get("new") or {}
     product = data.get("product")

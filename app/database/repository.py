@@ -256,21 +256,30 @@ class Repository:
                 for row in con.execute("SELECT * FROM monitored_edges WHERE source_node_id=?", (page_id,)).fetchall()
             }
             current_edges: set[tuple[int, str]] = set()
+            product_nodes_seen_on_page: set[str] = set()
             for identity, element in current.items():
                 row = previous.get(identity)
                 # Products are globally keyed by URL so the same product found
                 # through a second category becomes a new path, not a new
-                # product. Buttons remain page-scoped because identical labels
-                # on different pages are distinct controls.
+                # product. If one detail URL contains several purchase areas,
+                # include its validated Master Product ID so each area remains
+                # independently observable. Buttons remain page-scoped because
+                # identical labels on different pages are distinct controls.
                 if element.element_type == "PRODUCT" and element.href:
-                    node_identity = f"product:{element.href}"
+                    product_data = (element.payload_extra or {}).get("product") or {}
+                    master_id = (element.payload_extra or {}).get("master_product_id") or product_data.get("master_product_id") or product_data.get("product_id")
+                    node_identity = f"product:{master_id}" if master_id else f"product:{element.href}"
                     node_type = "PRODUCT"
+                    duplicate_product_on_page = node_identity in product_nodes_seen_on_page
+                    product_nodes_seen_on_page.add(node_identity)
                 elif element.element_type == "INTERNAL_LINK" and element.href:
                     node_identity = f"link:{element.href}"
                     node_type = "COLLECTION" if "collection" in element.href.casefold() else "UNKNOWN"
+                    duplicate_product_on_page = False
                 else:
                     node_identity = f"button:{page_url}:{identity}"
                     node_type = "INTERACTIVE_SECTION"
+                    duplicate_product_on_page = False
                 target_id, node_is_new = self._upsert_node_locked(con, node_type, node_identity,
                                                                     element.text or identity, element.href, now)
                 edge_type = ("PRODUCT_LINK" if element.element_type == "PRODUCT" else
@@ -287,7 +296,9 @@ class Repository:
                         events.append({"event_type": "NEW_REVEALED_CONTENT", "menu_identity": identity, "new": revealed_data})
                     if not emit_new:
                         event_type = None
-                    elif element.element_type == "PRODUCT" and not node_is_new:
+                    elif element.element_type == "PRODUCT" and duplicate_product_on_page:
+                        event_type = None
+                    elif element.element_type == "PRODUCT" and not node_is_new and not duplicate_product_on_page:
                         event_type = "NEW_PRODUCT_PATH"
                     else:
                         event_type = {"PRODUCT": "NEW_PRODUCT", "BUTTON": "NEW_BUTTON", "INTERNAL_LINK": "NEW_INTERNAL_LINK"}.get(element.element_type)

@@ -32,7 +32,7 @@ class TelegramNotifier:
             message = (f"{title} {prefix}CHROME HEARTS 새로운 상품 발견!\n\n"
                        f"상품명: {data.get('text') or data.get('name', 'Unknown')}\n"
                        f"발견 경로: {location}\n이벤트: {event_type}\n🕒 발견 시간: {now}\n\n"
-                       f"상품 URL:\n{data.get('href') or data.get('url') or '링크 없음'}")
+                       "상품 상세 정보와 장바구니 추가 버튼을 이어서 보내드립니다.")
         elif event_type in {"NEW_BUTTON", "BUTTON_REAPPEARED"}:
             verb = "재등장" if event_type == "BUTTON_REAPPEARED" else "신규"
             message = (f"🚨 {prefix}CHROME HEARTS 버튼 {verb}!\n\n"
@@ -43,19 +43,22 @@ class TelegramNotifier:
             message = (f"🟢 {prefix}CHROME HEARTS 상품 재입고!\n\n"
                        f"상품명: {data.get('text') or data.get('name', 'Unknown')}\n"
                        f"상태: 다시 구매 가능\n이벤트: RESTOCKED\n🕒 확인 시간: {now}\n\n"
-                       f"상품 URL:\n{data.get('href') or data.get('url') or '링크 없음'}")
+                       "상품 상세 정보와 장바구니 추가 버튼을 이어서 보내드립니다.")
         elif event_type in {"PRODUCT_REAPPEARED", "MENU_REAPPEARED", "LINK_REAPPEARED"}:
             message = (f"🔄 {prefix}CHROME HEARTS 재등장!\n\n"
                        f"대상: {data.get('text') or data.get('name', 'Unknown')}\n"
                        f"이벤트: {event_type}\n🕒 확인 시간: {now}\n\n"
-                       f"URL:\n{data.get('href') or data.get('url') or '링크 없음'}")
+                       "상세 페이지는 아래 버튼에서 열 수 있습니다.")
         else:
             message = (f"🚨 {prefix}CHROME HEARTS 신규 SHOP 탭 발견!\n\n"
                        f"📂 신규 카테고리: {data.get('name', 'Unknown')}\n"
                        f"📁 위치: {location}\n🕒 발견 시간: {now}\n\n"
                        f"🔗 해당 카테고리 바로가기\n{data.get('url') or '링크 없음'}")
         assert self.client is not None
-        self.send_message(message)
+        markup = None
+        if event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH", "RESTOCKED", "PRODUCT_REAPPEARED"} and (data.get("href") or data.get("url")):
+            markup = {"inline_keyboard": [[{"text": "🔎 상품 보기", "url": data.get("href") or data.get("url")}]]}
+        self.send_message(message, reply_markup=markup)
         logger.info("telegram notification sent chat_id=%s test=%s", self.chat_id, test)
 
     def send_message(self, text: str, reply_markup: dict | None = None) -> dict:
@@ -102,12 +105,16 @@ class TelegramNotifier:
         name = product.get("name") or "Chrome Hearts 상품"
         price = product.get("price") or "확인 중"
         url = product.get("url") or ""
-        caption = (f"🛍️ Chrome Hearts 신규 상품\n\n상품명: {name}\n가격: {price}\n링크: {url}\n\n"
+        caption = (f"🛍️ Chrome Hearts 신규 상품\n\n상품명: {name}\n가격: {price}\n\n"
                    "이 상품을 Chrome Hearts 장바구니에 담으시겠습니까?")
-        keyboard = {"inline_keyboard": [[
+        rows = []
+        if url:
+            rows.append([{"text": "🔎 상품 보기", "url": url}])
+        rows.append([
             {"text": "✅ 확인", "callback_data": f"cart:confirm:{request_id}"},
             {"text": "❌ 취소", "callback_data": f"cart:cancel:{request_id}"},
-        ]]}
+        ])
+        keyboard = {"inline_keyboard": rows}
         return self.send_photo(product.get("image_url") or "", caption, keyboard)
 
     def send_test(self) -> None:

@@ -1,8 +1,10 @@
 from pathlib import Path
 
 from app.database import Repository
-from app.models import ObservedElement
+from app.fetchers.base import FetchResult
+from app.models import MenuItem, ObservedElement
 from app.parsers import PageParser
+from app.services.page_scan import PageScanService
 
 
 def test_page_parser_detects_product_links_buttons_and_ignores_css_only_changes():
@@ -55,4 +57,53 @@ def test_product_stock_transition_emits_restocked(tmp_path: Path):
     repo.observe_page_elements(sold_out.page_url, [sold_out], "fixture")
     events = repo.observe_page_elements(available.page_url, [available], "fixture")
     assert [event["event_type"] for event in events] == ["RESTOCKED"]
+    repo.close()
+
+
+def test_detail_page_extracts_multiple_independent_products():
+    html = """
+    <main>
+      <div class='product-detail' data-pid='MASTER-A'>
+        <span class='product-metadata' data-pid='MASTER-A' data-name='ITEM A' data-price='$10'></span>
+        <img data-large-img='/images/a.jpg'>
+        <button class='swatch-attribute colorVal-attribute' aria-label='Select Color Black' aria-describedby='BLK'>Black</button>
+        <button class='swatch-attribute size-attribute' aria-label='Select Size S' aria-describedby='SML'>S selected</button>
+        <input class='add-to-cart-url' value='/Cart-AddProduct'>
+      </div>
+      <div class='product-detail' data-pid='MASTER-B'>
+        <span class='product-metadata' data-pid='MASTER-B' data-name='ITEM B' data-price='$20'></span>
+        <img data-large-img='/images/b.jpg'>
+        <button class='swatch-attribute colorVal-attribute' aria-label='Select Color White' aria-describedby='WHT'>White</button>
+        <button class='swatch-attribute size-attribute' aria-label='Select Size M' aria-describedby='MED'>M</button>
+        <input class='add-to-cart-url' value='/Cart-AddProduct'>
+      </div>
+    </main>
+    """
+    products = PageParser().extract_product_details_many(html, "https://example.test/detail")
+    assert [product["master_product_id"] for product in products] == ["MASTER-A", "MASTER-B"]
+    assert [product["name"] for product in products] == ["ITEM A", "ITEM B"]
+    assert [product["sizes"][0]["label"] for product in products] == ["S", "M"]
+
+
+def test_page_scan_emits_one_event_per_product_area_without_same_scan_duplicates(tmp_path: Path):
+    category_url = "https://example.test/category"
+    detail_url = "https://example.test/detail"
+    category_html = "<main><a class='product-card' href='/detail?dwvar_color=BLK'>new shop product</a><a class='product-card' href='/detail'>same product area</a></main>"
+    detail_html = """
+    <main>
+      <div class='product-detail' data-pid='MASTER-A'><span class='product-metadata' data-pid='MASTER-A' data-name='ITEM A' data-price='$10'></span><input class='add-to-cart-url' value='/Cart-AddProduct'></div>
+      <div class='product-detail' data-pid='MASTER-B'><span class='product-metadata' data-pid='MASTER-B' data-name='ITEM B' data-price='$20'></span><input class='add-to-cart-url' value='/Cart-AddProduct'></div>
+    </main>
+    """
+
+    class Fetcher:
+        def fetch_url(self, url, **kwargs):
+            return FetchResult(200, category_html if url == category_url else detail_html, final_url=url)
+
+    repo = Repository(tmp_path / "multi.db")
+    scanner = PageScanService(Fetcher(), PageParser(), repo, "fixture", category_interval_seconds=None, detail_interval_seconds=None)
+    events = scanner.scan([MenuItem.make("New Shop", category_url, None, None, 0, 0)], emit_new=True)
+    product_events = [event for event in events if event["event_type"] == "NEW_PRODUCT"]
+    assert {event["new"]["product"]["master_product_id"] for event in product_events} == {"MASTER-A", "MASTER-B"}
+    assert len(product_events) == 2
     repo.close()

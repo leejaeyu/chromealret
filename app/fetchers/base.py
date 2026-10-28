@@ -11,6 +11,7 @@ class FetchResult:
     etag: str | None = None
     last_modified: str | None = None
     not_modified: bool = False
+    final_url: str | None = None
 
 
 class MenuFetcher(Protocol):

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
-import time
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -65,6 +65,22 @@ def _variation_id(response: httpx.Response, fallback: str = "") -> str:
         if payload.get("id"):
             return str(payload["id"])
     return fallback
+
+
+def _variation_state(response: httpx.Response) -> dict:
+    """Return the real PID and purchase flags from Product-Variation JSON."""
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        return {}
+    product = payload.get("product") if isinstance(payload, dict) else None
+    if not isinstance(product, dict):
+        return {}
+    return {
+        "id": str(product.get("id") or ""),
+        "available": product.get("available"),
+        "ready_to_order": product.get("readyToOrder"),
+    }
 
 
 def _cart_contains_product(html: str, variation_id: str, product_id: str, name: str) -> bool:
@@ -138,7 +154,22 @@ class ChromeHeartsCartService:
         except httpx.HTTPError:
             return False, "Chrome Hearts 로그인 요청에 실패했습니다."
 
-    def product_options(self, request: CartRequest) -> dict:
+    def _variation_url(self, request: CartRequest, details: dict, *, color_value: str = "", size_value: str = "") -> str:
+        base_id = str(details.get("product_id") or request.product_id or "").strip()
+        if not base_id:
+            return ""
+        query = parse_qs(urlsplit(request.product_url).query)
+        color = color_value or (query.get(f"dwvar_{base_id}_colorVal") or [""])[0]
+        size = size_value or (query.get(f"dwvar_{base_id}_size") or [""])[0]
+        params = {
+            f"dwvar_{base_id}_colorVal": color,
+            f"dwvar_{base_id}_size": size,
+            "pid": base_id,
+            "quantity": "1",
+        }
+        return "https://www.chromehearts.com/on/demandware.store/Sites-ChromeHearts-Site/en_US/Product-Variation?" + urlencode(params)
+
+    def product_options(self, request: CartRequest, *, color_value: str = "", size_value: str = "") -> dict:
         """Refresh the product page; callers must use this at button time."""
         account = ChromeHeartsAccount.objects.filter(user=request.user).first()
         if not account:
@@ -146,7 +177,21 @@ class ChromeHeartsCartService:
         with self._client(account) as client:
             response = client.get(request.product_url)
             response.raise_for_status()
-            return PageParser().extract_product_details(response.text, request.product_url)
+            parser = PageParser()
+            details = parser.extract_product_details(response.text, request.product_url)
+            variation_url = self._variation_url(request, details, color_value=color_value, size_value=size_value)
+            if variation_url:
+                variation_response = client.get(variation_url)
+                if variation_response.status_code == 200:
+                    try:
+                        payload = variation_response.json()
+                    except (TypeError, ValueError):
+                        payload = None
+                    if isinstance(payload, dict) and isinstance(payload.get("product"), dict):
+                        variation = parser.extract_variation_details(payload, variation_url)
+                        if variation:
+                            details.update({key: value for key, value in variation.items() if value not in ("", [], {})})
+            return details
 
     def add_to_cart(self, request: CartRequest) -> tuple[bool, str, str]:
         account = ChromeHeartsAccount.objects.filter(user=request.user).first()
@@ -184,11 +229,19 @@ class ChromeHeartsCartService:
                 # Demandware exposes the real variation PID in the variation
                 # response, not in the human-readable S/M/L value. Resolve it
                 # again at click time and only then submit Cart-AddProduct.
-                option_url = (size or color or {}).get("url") or ""
+                option_url = self._variation_url(
+                    request,
+                    details,
+                    color_value=str(request.selected_color_value or (color or {}).get("value") or ""),
+                    size_value=str(request.selected_size_value or (size or {}).get("value") or ""),
+                )
                 if option_url:
                     variation_response = client.get(option_url)
                     if variation_response.status_code == 200:
                         variation_id = _variation_id(variation_response)
+                        variation_state = _variation_state(variation_response)
+                        if variation_state.get("available") is False or variation_state.get("ready_to_order") is False:
+                            return False, "선택한 옵션이 품절되었거나 구매할 수 없습니다.", str(variation_id or "")
                         if not variation_id:
                             variation = PageParser().extract_product_details(variation_response.text, option_url)
                             variation_id = variation.get("product_id") or ""
@@ -223,12 +276,28 @@ class ChromeHeartsCartService:
             lock.release()
 
 
+def _option_label(item: dict, kind: str) -> str:
+    value = str(item.get("value") or "").strip()
+    label = str(item.get("display_value") or item.get("label") or "").strip()
+    label = re.sub(r"\bselected\b", "", label, flags=re.IGNORECASE).strip()
+    if not label or re.match(r"https?://", label, flags=re.IGNORECASE):
+        label = value
+    if kind == "size":
+        label = {"SML": "S", "MED": "M", "LRG": "L", "1XL": "XL", "2XL": "XXL"}.get(value.upper(), label)
+    return label[:32]
+
+
 def _keyboard(items: list[dict], kind: str, request: CartRequest) -> dict:
     rows = []
-    for index, item in enumerate(items):
+    seen = set()
+    for item in items:
         if not item.get("available", True):
             continue
-        rows.append({"text": item.get("label") or item.get("value"), "callback_data": f"cart:{kind}:{request.callback_nonce}:{index}"})
+        value = str(item.get("value") or "").strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        rows.append({"text": _option_label(item, kind), "callback_data": f"cart:{kind}:{request.callback_nonce}:{quote(value, safe='')}"})
     return {"inline_keyboard": [rows[i:i + 3] for i in range(0, len(rows), 3)] + [[{"text": "❌ 취소", "callback_data": f"cart:cancel:{request.callback_nonce}"}]]}
 
 
@@ -246,6 +315,18 @@ class TelegramCartInteractionService:
         except Exception:
             logger.debug("callback acknowledgement failed", exc_info=True)
 
+    def _clear_keyboard(self, token: str, chat_id: str, message_id: str | int | None):
+        if not message_id:
+            return
+        try:
+            _api(token, "editMessageReplyMarkup", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reply_markup": {"inline_keyboard": []},
+            })
+        except Exception:
+            logger.debug("callback keyboard cleanup failed", exc_info=True)
+
     def handle_update(self, connection: TelegramConnection, update: dict) -> None:
         query = update.get("callback_query") or {}
         data = str(query.get("data") or "")
@@ -262,6 +343,7 @@ class TelegramCartInteractionService:
         request = CartRequest.objects.select_related("user").filter(callback_nonce=parts[2], connection=connection, user=connection.user).first()
         if not request:
             return
+        self._clear_keyboard(token, str(chat.get("id")), message.get("message_id"))
         action = parts[1]
         if action == "cancel":
             with transaction.atomic():
@@ -270,24 +352,19 @@ class TelegramCartInteractionService:
                     request.status = CartRequest.Status.CANCELLED
                     request.completed_at = timezone.now()
                     request.save(update_fields=["status", "completed_at", "updated_at"])
-            self._send(connection, "❌ 장바구니 추가를 취소했습니다.")
+                    self._send(connection, "❌ 장바구니 추가를 취소했습니다.")
             return
         if action == "confirm":
             self._confirm(connection, request)
             return
         if len(parts) != 4 or action not in {"color", "size"}:
             return
-        try:
-            index = int(parts[3])
-        except ValueError:
-            return
-        self._choose(connection, request, action, index)
+        self._choose(connection, request, action, unquote(parts[3]))
 
     def _confirm(self, connection, request):
         with transaction.atomic():
             request = CartRequest.objects.select_for_update().get(pk=request.pk)
             if request.status != CartRequest.Status.OFFERED:
-                self._send(connection, "이미 처리된 장바구니 요청입니다.")
                 return
             account = ChromeHeartsAccount.objects.filter(user=request.user).first()
             if not account:
@@ -300,13 +377,13 @@ class TelegramCartInteractionService:
             except Exception:
                 details = request.product_payload or {}
             request.product_payload = details
-            self._send(connection, f"연결된 Chrome Hearts 계정: {mask_email(decrypt_token(account.encrypted_email))}\n\n이 계정의 장바구니에 상품을 담습니다.\n\n어떤 사이즈를 선택하시겠습니까?")
+            self._send(connection, f"연결된 Chrome Hearts 계정: {mask_email(decrypt_token(account.encrypted_email))}\n\n이 계정의 장바구니에 상품을 담습니다.")
             colors = details.get("colors") or []
             sizes = details.get("sizes") or []
             if len(colors) > 1:
                 request.status = CartRequest.Status.WAITING_COLOR
                 request.save(update_fields=["status", "updated_at"])
-                self._send(connection, "먼저 색상을 선택해주세요.", _keyboard(colors, "color", request))
+                self._send(connection, "어떤 색상을 선택하시겠습니까?", _keyboard(colors, "color", request))
             elif sizes:
                 request.status = CartRequest.Status.WAITING_SIZE
                 request.save(update_fields=["status", "updated_at"])
@@ -317,34 +394,38 @@ class TelegramCartInteractionService:
                 request.save(update_fields=["status", "error", "updated_at"])
                 self._send(connection, "❌ 선택 가능한 사이즈를 확인하지 못했습니다.")
 
-    def _choose(self, connection, request, action, index):
+    def _choose(self, connection, request, action, value):
         with transaction.atomic():
             request = CartRequest.objects.select_for_update().get(pk=request.pk)
             expected = CartRequest.Status.WAITING_COLOR if action == "color" else CartRequest.Status.WAITING_SIZE
             if request.status != expected:
-                self._send(connection, "이미 처리되었거나 만료된 선택입니다.")
                 return
             try:
-                refreshed = ChromeHeartsCartService().product_options(request)
+                refreshed = ChromeHeartsCartService().product_options(
+                    request,
+                    color_value=str(request.selected_color_value or "") if action == "size" else "",
+                )
             except Exception:
                 refreshed = request.product_payload
             if refreshed:
                 request.product_payload = refreshed
             options = (request.product_payload or {}).get("colors" if action == "color" else "sizes") or []
             available = [item for item in options if item.get("available", True)]
-            if index >= len(available):
+            selected = next((item for item in available if str(item.get("value") or "") == value), None)
+            if not selected:
                 self._send(connection, "해당 옵션을 확인하지 못했습니다. 다시 시도해주세요.")
                 return
-            selected = available[index]
             if action == "color":
-                request.selected_color = selected.get("label", "")
+                request.selected_color = _option_label(selected, "color")
                 request.selected_color_value = selected.get("value", "")
+                refreshed = ChromeHeartsCartService().product_options(request, color_value=request.selected_color_value) or request.product_payload
+                request.product_payload = refreshed
                 request.status = CartRequest.Status.WAITING_SIZE
-                request.save(update_fields=["selected_color", "selected_color_value", "status", "updated_at"])
+                request.save(update_fields=["selected_color", "selected_color_value", "product_payload", "status", "updated_at"])
                 sizes = (request.product_payload or {}).get("sizes") or []
                 self._send(connection, "어떤 사이즈를 선택하시겠습니까?", _keyboard(sizes, "size", request))
                 return
-            request.selected_size = selected.get("label", "")
+            request.selected_size = _option_label(selected, "size")
             request.selected_size_value = selected.get("value", "")
             request.status = CartRequest.Status.ADDING
             request.save(update_fields=["selected_size", "selected_size_value", "status", "updated_at"])

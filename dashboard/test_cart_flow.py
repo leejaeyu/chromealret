@@ -1,7 +1,7 @@
 from django.test import SimpleTestCase
 
 from app.parsers.page_parser import PageParser
-from .cart_service import _authentication_challenge, _cart_contains_product, _login_form, _variation_id, mask_email
+from .cart_service import _authentication_challenge, _cart_contains_product, _keyboard, _login_form, _variation_id, mask_email
 
 
 class CartFlowParserTests(SimpleTestCase):
@@ -33,6 +33,32 @@ class CartFlowParserTests(SimpleTestCase):
         self.assertEqual(product["colors"][0]["label"], "Black / White")
         self.assertEqual(product["colors"][0]["value"], "WNB")
         self.assertEqual(product["sizes"][0]["value"], "MED")
+
+    def test_strips_selected_from_size_labels_and_normalizes_variation_json(self):
+        product = PageParser().extract_product_details(
+            '<div class="product-metadata" data-pid="SKU-1" data-name="ITEM"></div>'
+            '<button class="swatch-attribute size-attribute" aria-label="Select Size S" '
+            'aria-describedby="SML" data-url="/variation?size=SML">S selected</button>',
+            "https://www.chromehearts.com/item/SKU-1.html",
+        )
+        self.assertEqual(product["sizes"][0]["label"], "S")
+        normalized = PageParser().extract_variation_details({"product": {"id": "SKU-1-MED", "available": True, "readyToOrder": True, "variationAttributes": [
+            {"id": "colorVal", "values": [{"value": "WNB", "displayValue": "Black / White", "selected": True, "selectable": True, "url": "/v"}]},
+            {"id": "size", "values": [{"value": "MED", "displayValue": "M", "selected": True, "selectable": True, "url": "/v"}]},
+        ]}}, "https://www.chromehearts.com/item/SKU-1.html")
+        self.assertEqual(normalized["colors"][0]["label"], "Black / White")
+        self.assertEqual(normalized["sizes"][0]["label"], "M")
+
+    def test_keyboard_uses_option_codes_not_urls_or_state(self):
+        request = type("Request", (), {"callback_nonce": "nonce"})()
+        markup = _keyboard([
+            {"label": "S selected", "value": "SML", "url": "https://example.com/v", "available": True},
+            {"label": "selected", "value": "MED", "url": "https://example.com/v", "available": True},
+        ], "size", request)
+        buttons = markup["inline_keyboard"][0]
+        self.assertEqual([button["text"] for button in buttons], ["S", "M"])
+        self.assertNotIn("selected", str(markup).casefold())
+        self.assertNotIn("https://", str(markup))
 
     def test_verifies_variation_and_cart_contents(self):
         class Response:

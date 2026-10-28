@@ -77,7 +77,7 @@ class HttpMenuFetcher:
                 # custom transport without response hooks.
                 self._enforce_us_cookies()
                 if response.status_code == 304:
-                    return FetchResult(304, None, etag, last_modified, True)
+                    return FetchResult(304, None, etag, last_modified, True, str(response.url))
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After")
                     raise FetchError(f"HTTP 429; Retry-After={retry_after or 'not provided'}")
@@ -88,7 +88,7 @@ class HttpMenuFetcher:
                 if response.status_code != 200:
                     raise FetchError(f"HTTP {response.status_code}; response is not parsed")
                 return FetchResult(200, response.text, response.headers.get("ETag"),
-                                   response.headers.get("Last-Modified"))
+                                   response.headers.get("Last-Modified"), final_url=str(response.url))
             except (httpx.HTTPError, FetchError) as exc:
                 last_error = exc
                 if isinstance(exc, FetchError) and "429" in str(exc):

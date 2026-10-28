@@ -4,6 +4,7 @@ import logging
 from collections.abc import Iterable
 from dataclasses import replace
 import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.database import Repository
 from app.models import MenuItem
@@ -40,10 +41,21 @@ class PageScanService:
         self._last_category_scan = 0.0
         self._last_detail_scan = 0.0
         self._known_detail_urls: set[str] = set()
-        self._product_details_cache: dict[str, dict] = {}
+        self._product_details_cache: dict[str, list[dict]] = {}
+        self._scan_product_keys: set[str] = set()
+        self._known_product_ids: set[str] = set()
+
+    @staticmethod
+    def _detail_page_url(url: str) -> str:
+        """Use one page target for query variants of the same product URL."""
+        parts = urlsplit(url)
+        query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                 if not key.casefold().startswith("dwvar_") and key.casefold() != "quantity"]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
     def scan(self, items: Iterable[MenuItem], emit_new: bool = True) -> list[dict]:
         now = time.monotonic()
+        self._scan_product_keys = set()
         category_due = self.category_interval_seconds is None or now - self._last_category_scan >= self.category_interval_seconds
         detail_due = self.detail_interval_seconds is None or now - self._last_detail_scan >= self.detail_interval_seconds
         if not category_due and not detail_due:
@@ -66,7 +78,7 @@ class PageScanService:
                 events.extend(page_events)
                 for element in parsed:
                     if element.element_type == "PRODUCT" and element.href:
-                        self._known_detail_urls.add(element.href)
+                        self._known_detail_urls.add(self._detail_page_url(element.href))
 
         if detail_due:
             self._last_detail_scan = now
@@ -81,6 +93,12 @@ class PageScanService:
             if result.status_code != 200 or not result.html:
                 return [], []
             elements = self.parser.scan(result.html, url)
+            # A product detail page may contain recommendation links. The
+            # purchase areas for the current page are added from validated
+            # roots below; recommendation links must not create duplicate
+            # discovery events for the same Master Product ID.
+            if page_type == "PRODUCT":
+                elements = [element for element in elements if element.element_type != "PRODUCT"]
             # Enrich product discovery events from the real detail page so a
             # Telegram cart offer is only sent when name/price/image/options
             # have actually been confirmed.  Failures are intentionally
@@ -92,15 +110,68 @@ class PageScanService:
                     continue
                 details = self._product_details_cache.get(element.href)
                 if details is None:
-                    details = self._load_product_details(element.href)
-                    self._product_details_cache[element.href] = details or {}
+                    details = self._load_product_details_many(element.href)
+                    self._product_details_cache[element.href] = details
                 if details:
-                    extra = dict(element.payload_extra or {})
-                    extra["product"] = details
-                    enriched.append(replace(element, payload_extra=extra))
+                    for position, product in enumerate(details):
+                        master_id = str(product.get("master_product_id") or product.get("product_id") or position)
+                        final_url = product.get("url") or element.href
+                        extra = dict(element.payload_extra or {})
+                        extra["product"] = product
+                        extra["master_product_id"] = master_id
+                        extra["discovered_href"] = element.href
+                        extra["final_url"] = final_url
+                        self._scan_product_keys.add(master_id)
+                        self._known_product_ids.add(master_id)
+                        enriched.append(replace(
+                            element,
+                            identity_key=f"{element.identity_key}|product:{master_id}",
+                            text=product.get("name") or element.text,
+                            href=final_url,
+                            payload_extra=extra,
+                        ))
                 else:
                     enriched.append(element)
             elements = enriched
+            # A detail URL can itself contain multiple independent purchase
+            # areas and may not have product links in its anchor graph. Add
+            # one synthetic product observation per validated product root.
+            if page_type == "PRODUCT":
+                details = self._product_details_cache.get(url)
+                if details is None:
+                    details = self._load_product_details_many(url)
+                    self._product_details_cache[url] = details
+                observed_ids = {
+                    str((element.payload_extra or {}).get("master_product_id") or "")
+                    for element in elements if element.element_type == "PRODUCT"
+                }
+                for position, product in enumerate(details):
+                    master_id = str(product.get("master_product_id") or product.get("product_id") or position)
+                    if master_id in observed_ids:
+                        continue
+                    if master_id in self._known_product_ids:
+                        continue
+                    final_url = product.get("url") or url
+                    if master_id in self._scan_product_keys:
+                        continue
+                    self._scan_product_keys.add(master_id)
+                    self._known_product_ids.add(master_id)
+                    elements.append(ObservedElement(
+                        page_url=url,
+                        element_type="PRODUCT",
+                        identity_key=f"product-detail:{url}|product:{master_id}",
+                        text=product.get("name") or master_id,
+                        href=final_url,
+                        parent_section="PRODUCT_DETAIL",
+                        action_type="PAGE_NAVIGATION",
+                        node_type="PRODUCT",
+                        payload_extra={
+                            "product": product,
+                            "master_product_id": master_id,
+                            "discovered_href": url,
+                            "final_url": final_url,
+                        },
+                    ))
             reveal_fetcher = getattr(self.fetcher, "fetch_url_with_reveals", None)
             if reveal_fetcher and any(element.action_type == "CONTENT_REVEAL" for element in elements):
                 revealed = reveal_fetcher(url)
@@ -122,13 +193,18 @@ class PageScanService:
             logger.warning("page scan skipped url=%s error=%s", url, exc)
             return [], []
 
-    def _load_product_details(self, url: str) -> dict | None:
+    def _load_product_details_many(self, url: str) -> list[dict]:
         try:
             result = self.fetcher.fetch_url(url)
             if result.status_code != 200 or not result.html:
-                return None
-            details = self.parser.extract_product_details(result.html, url)
-            return details if details.get("name") and details.get("available") else None
+                return []
+            final_url = getattr(result, "final_url", None) or url
+            details = self.parser.extract_product_details_many(result.html, final_url)
+            return [product for product in details if product.get("name") and product.get("available")]
         except Exception as exc:
             logger.debug("product detail enrichment skipped url=%s error=%s", url, exc)
-            return None
+            return []
+
+    def _load_product_details(self, url: str) -> dict | None:
+        """Compatibility helper for callers that only need the first product."""
+        return (self._load_product_details_many(url) or [None])[0]

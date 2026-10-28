@@ -53,3 +53,20 @@ def test_failed_delivery_stays_in_outbox(tmp_path):
     row = repo.pending_outbox()[0]
     assert row["status"] == "PENDING" and row["attempt_count"] == 1
     repo.close()
+
+
+def test_each_product_gets_its_own_short_cart_offer():
+    client = FakeClient()
+    notifier = TelegramNotifier("token", "123", client)
+    products = [
+        {"name": "ITEM A", "price": "$10", "url": "https://www.chromehearts.com/a.html", "image_url": ""},
+        {"name": "ITEM B", "price": "$20", "url": "https://www.chromehearts.com/b.html", "image_url": ""},
+    ]
+    for product in products:
+        notifier.send_product_offer(product, product["name"])
+    assert len(client.calls) == 2
+    for call, product in zip(client.calls, products):
+        payload = call[1]
+        assert product["name"] in payload["text"]
+        assert product["url"] not in payload["text"]
+        assert payload["reply_markup"]["inline_keyboard"][0][0]["text"] == "🔎 상품 보기"

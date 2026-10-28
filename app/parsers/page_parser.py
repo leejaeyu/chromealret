@@ -29,9 +29,16 @@ class PageParser:
             raw_href = anchor.get("href") or self._onclick_url(anchor.get("onclick"))
             href = self._resolve_url(page_url, raw_href)
             text = " ".join(anchor.get_text(" ", strip=True).split())
-            data_id = anchor.get("data-product-id") or anchor.get("data-pid")
+            product_parent = anchor.find_parent(
+                lambda candidate: isinstance(candidate, Tag) and (
+                    candidate.get("data-pid") or any("product" in str(value).casefold() for value in candidate.get("class", []))
+                )
+            )
+            data_id = anchor.get("data-product-id") or anchor.get("data-pid") or (product_parent.get("data-pid") if product_parent else None)
             classes = " ".join(anchor.get("class", []))
             product_like = bool(data_id or "product" in classes.casefold() or "product" in (anchor.get("href") or "").casefold())
+            if not product_like and href and product_parent:
+                product_like = urlsplit(href).path.casefold().endswith(".html")
             if href and not self._is_internal(page_url, href):
                 continue
             element_type = "PRODUCT" if product_like else "INTERNAL_LINK"
@@ -68,6 +75,41 @@ class PageParser:
             raise PageParseError("page has no trustworthy content container")
         return elements
 
+    def extract_product_details_many(self, html: str, page_url: str) -> list[dict]:
+        """Extract every independent purchase area present in a page.
+
+        Chrome Hearts detail pages expose a ``.product-detail[data-pid]``
+        root.  Category pages use the same product metadata inside each card.
+        We resolve roots from the observed ``data-pid``/add-to-cart DOM rather
+        than assuming a page contains one product.
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        roots: list[Tag] = list(soup.select(".product-detail[data-pid], .product[data-pid]"))
+        if not roots:
+            for metadata in soup.select("[data-pid][data-name]"):
+                root = metadata
+                for parent in metadata.parents:
+                    if not isinstance(parent, Tag):
+                        continue
+                    classes = {str(value).casefold() for value in parent.get("class", [])}
+                    has_cart = bool(parent.select_one("input.add-to-cart-url, button.add-to-cart, form[action*='Cart-AddProduct']"))
+                    if parent.get("data-pid") == metadata.get("data-pid") and ("product-detail" in classes or has_cart):
+                        root = parent
+                        break
+                roots.append(root)
+        unique_roots: list[Tag] = []
+        seen: set[tuple[str, str]] = set()
+        for root in roots:
+            identity = (str(root.get("data-pid") or ""), str(root.get("data-name") or ""))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            unique_roots.append(root)
+        if not unique_roots:
+            details = self.extract_product_details(html, page_url)
+            return [details] if details.get("product_id") or details.get("name") else []
+        return [self.extract_product_details(str(root), page_url) for root in unique_roots]
+
     def extract_product_details(self, html: str, page_url: str) -> dict:
         """Extract product/option data used by the Telegram cart flow.
 
@@ -81,7 +123,7 @@ class PageParser:
         name = (metadata.get("data-name") if metadata else "") or ""
         price = (metadata.get("data-price") if metadata else "") or ""
         image_url = ""
-        image = soup.select_one("img[data-large-img], .product-detail img")
+        image = soup.select_one("img[data-large-img], .product-detail img, .product-tile img.tile-image")
         if image:
             image_url = image.get("data-large-img") or image.get("src") or ""
         cart_url = ""
@@ -114,35 +156,116 @@ class PageParser:
         available = availability not in {"", "http://schema.org/soldout", "https://schema.org/soldout"}
         if not availability:
             available = bool(soup.select("button.swatch-attribute, .add-to-cart-url"))
+            if not available and soup.select_one(".product-tile, a.pdp-link-image"):
+                card_text = soup.get_text(" ", strip=True).casefold()
+                available = not any(marker in card_text for marker in ("sold out", "out of stock", "unavailable"))
+
+        product_url = canonical_url(page_url)
+        product_link = soup.select_one("a.pdp-link-image[href], a.product-tile[href]")
+        if product_link:
+            product_url = self._resolve_url(page_url, product_link.get("href")) or product_url
 
         def options(selector: str, value_attr: str = "data-url") -> list[dict]:
+            is_size = "size" in selector.casefold()
+            size_labels = {"SML": "S", "MED": "M", "LRG": "L", "1XL": "XL", "2XL": "XXL"}
             result = []
             for button in soup.select(selector):
                 label = " ".join(button.get_text(" ", strip=True).split())
                 aria_label = " ".join(str(button.get("aria-label") or "").split())
-                if not label or label.casefold() == "selected":
+                # Chrome Hearts appends the state marker to the visible text
+                # (for example, ``S selected``).  It is state, not an option
+                # label, and must never be sent to Telegram.
+                label = re.sub(r"\bselected\b", "", label, flags=re.IGNORECASE).strip()
+                if not label or label.casefold().startswith("http"):
                     label = re.sub(r"^select\s+(?:color|size)\s+", "", aria_label, flags=re.IGNORECASE).strip() or label
-                value = button.get("data-value") or button.get("aria-describedby") or button.get(value_attr) or label
-                url = self._resolve_url(page_url, button.get("data-url")) or ""
+                swatch_value = button.get("data-swatchid")
+                swatch_image = button.select_one("img[alt]")
+                if not label and swatch_image:
+                    label = " ".join(str(swatch_image.get("alt") or "").split())
+                value = swatch_value or button.get("data-value") or button.get("aria-describedby") or button.get(value_attr) or label
+                url = self._resolve_url(page_url, button.get("data-pdpurl") or button.get("data-url")) or ""
                 disabled = button.has_attr("disabled") or any("disabled" in c.casefold() or "unavailable" in c.casefold() for c in button.get("class", []))
+                if is_size and str(value).upper() in size_labels:
+                    label = size_labels[str(value).upper()]
                 if label or value:
                     result.append({"label": label or str(value), "value": str(value), "url": url, "available": not disabled})
             return result
 
-        colors = options("button.swatch-attribute.colorVal-attribute, button.swatch-attribute.color-attribute")
+        colors = options("button.swatch-attribute.colorVal-attribute, button.swatch-attribute.color-attribute, button.swatch-plp")
         sizes = options("button.swatch-attribute.size-attribute")
         return {
             "product_id": product_id,
+            "master_product_id": product_id,
             "name": name,
             "price": price,
             "currency": "USD",
             "image_url": self._resolve_url(page_url, image_url) or image_url,
-            "url": canonical_url(page_url),
+            "url": product_url,
             "cart_add_url": cart_url,
             "cart_url": "https://www.chromehearts.com/cart",
             "colors": colors,
             "sizes": sizes,
             "available": available,
+        }
+
+    def extract_variation_details(self, payload: dict, page_url: str = "") -> dict:
+        """Normalize Demandware Product-Variation JSON into cart-flow options.
+
+        ``value`` is the internal option code, ``displayValue`` is the human
+        label, and ``selected``/``selectable`` are state flags.  URLs are kept
+        only as request targets; they are never used as button labels.
+        """
+        product = payload.get("product") if isinstance(payload, dict) else None
+        if not isinstance(product, dict):
+            return {}
+
+        size_labels = {"SML": "S", "MED": "M", "LRG": "L", "1XL": "XL", "2XL": "XXL"}
+
+        def normalize(attribute: dict) -> list[dict]:
+            is_size = str(attribute.get("id") or attribute.get("attributeId") or "").casefold() == "size"
+            values = attribute.get("values") or []
+            result = []
+            seen = set()
+            for item in values:
+                if not isinstance(item, dict):
+                    continue
+                value = str(item.get("value") or "").strip()
+                if not value or value in seen:
+                    continue
+                seen.add(value)
+                label = str(item.get("displayValue") or value).strip()
+                label = re.sub(r"\bselected\b", "", label, flags=re.IGNORECASE).strip()
+                if is_size:
+                    label = size_labels.get(value.upper(), label)
+                result.append({
+                    "label": label or value,
+                    "value": value,
+                    "url": self._resolve_url(page_url, str(item.get("url") or "")) or str(item.get("url") or ""),
+                    "available": bool(item.get("selectable", True)),
+                    "selected": bool(item.get("selected", False)),
+                })
+            return result
+
+        attributes = product.get("variationAttributes") or []
+        colors = []
+        sizes = []
+        for attribute in attributes:
+            if not isinstance(attribute, dict):
+                continue
+            attribute_id = str(attribute.get("id") or attribute.get("attributeId") or "").casefold()
+            values = normalize(attribute)
+            if "color" in attribute_id:
+                colors = values
+            elif attribute_id == "size" or "size" in attribute_id:
+                sizes = values
+        return {
+            "product_id": str(product.get("id") or ""),
+            "name": str(product.get("productName") or ""),
+            "price": str(product.get("price") or product.get("renderedPrice") or ""),
+            "colors": colors,
+            "sizes": sizes,
+            "available": bool(product.get("available", True)),
+            "ready_to_order": bool(product.get("readyToOrder", False)),
         }
 
     def _resolve_url(self, page_url: str, raw: str | None) -> str | None:

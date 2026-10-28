@@ -20,7 +20,7 @@ class BrowserMenuFetcher:
                 self._page = self._browser.new_page()
             self._page.goto(url, wait_until="domcontentloaded", timeout=30000)
             self._page.wait_for_load_state("networkidle", timeout=10000)
-            return FetchResult(200, self._page.content())
+            return FetchResult(200, self._page.content(), final_url=self._page.url)
         except Exception as exc:
             self.close()
             raise RuntimeError(f"browser fetch failed: {exc}") from exc
@@ -48,7 +48,7 @@ class BrowserMenuFetcher:
                     self._page.wait_for_timeout(100)
                 except Exception:
                     continue
-            return FetchResult(200, self._page.content())
+            return FetchResult(200, self._page.content(), final_url=self._page.url)
         except Exception as exc:
             raise RuntimeError(f"browser reveal failed: {exc}") from exc
 
