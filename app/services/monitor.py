@@ -86,9 +86,37 @@ class MonitorService:
 
     def deliver_outbox(self) -> dict:
         sent, failed = 0, 0
-        for row in self.repo.pending_outbox():
+        pending = self.repo.pending_outbox()
+        work = []
+        batches = {}
+        for row in pending:
+            payload = json.loads(row["payload"])
+            batch_key = self._list_batch_key(payload)
+            if batch_key is None:
+                work.append((row, payload))
+                continue
+            if batch_key not in batches:
+                batch = []
+                batches[batch_key] = batch
+                work.append((batch_key, batch))
+            batches[batch_key].append((row, payload))
+
+        for item in work:
+            if isinstance(item[0], tuple):
+                rows = item[1]
+                payload = self._list_batch_payload(rows)
+                try:
+                    self.notifier.send_event(payload, test=self.test_notifications)
+                    for row, _ in rows:
+                        self.repo.outbox_sent(row["id"])
+                    sent += len(rows)
+                except Exception as exc:
+                    for row, _ in rows:
+                        self.repo.outbox_failed(row["id"], str(exc))
+                    failed += len(rows)
+                continue
+            row, payload = item
             try:
-                payload = json.loads(row["payload"])
                 # Preserve the central event identity for per-member deduplication.
                 # The notifier ignores this private field when formatting Telegram text.
                 payload["_delivery_event_id"] = row["event_id"]
@@ -97,3 +125,49 @@ class MonitorService:
             except Exception as exc:
                 self.repo.outbox_failed(row["id"], str(exc)); failed += 1
         return {"sent": sent, "failed": failed}
+
+    @staticmethod
+    def _list_batch_key(payload: dict) -> tuple[str, str] | None:
+        if payload.get("event_type") != "NEW_PRODUCT":
+            return None
+        data = payload.get("new") or {}
+        if data.get("page_kind") != "LIST" or not isinstance(data.get("product"), dict):
+            return None
+        page_url = data.get("page_url")
+        return ("LIST", page_url) if page_url else None
+
+    @staticmethod
+    def _list_batch_payload(rows: list[tuple[object, dict]]) -> dict:
+        first = rows[0][1].get("new") or {}
+        products = []
+        seen = set()
+        for _, payload in rows:
+            data = payload.get("new") or {}
+            product = data.get("product")
+            if not isinstance(product, dict):
+                continue
+            product = dict(product)
+            for key in ("page_kind", "list_index", "list_count"):
+                if data.get(key) is not None:
+                    product.setdefault(key, data[key])
+            identity = str(product.get("master_product_id") or product.get("product_id") or product.get("url") or product.get("name"))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            products.append(product)
+        products.sort(key=lambda product: (product.get("list_index") or 0, product.get("name") or ""))
+        page_url = first.get("page_url")
+        return {
+            "event_type": "NEW_PRODUCT_BATCH",
+            "menu_identity": f"list:{page_url}",
+            "new": {
+                "name": first.get("parent") or first.get("name") or "상품 목록",
+                "text": first.get("parent") or first.get("name") or "상품 목록",
+                "page_kind": "LIST",
+                "page_url": page_url,
+                "href": page_url,
+                "url": page_url,
+                "list_count": len(products),
+                "products": products,
+            },
+        }

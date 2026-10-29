@@ -94,3 +94,19 @@ def test_product_offer_names_listing_or_detail_page_kind():
     assert "상품 목록에서 확인된 상품" in client.calls[0][1]["text"]
     assert "위치: 상품 목록 2/6" in client.calls[0][1]["text"]
     assert "상품 상세페이지에서 확인된 상품" in client.calls[1][1]["text"]
+
+
+def test_product_list_offer_uses_one_message_with_per_product_actions():
+    client = FakeClient()
+    notifier = TelegramNotifier("token", "123", client)
+    products = [
+        {"name": "ITEM A", "price": "95.00", "url": "https://www.chromehearts.com/a.html"},
+        {"name": "ITEM B", "price": "100.00", "url": "https://www.chromehearts.com/b.html"},
+    ]
+    notifier.send_product_list_offer(products, ["request-a", "request-b"], list_url="https://www.chromehearts.com/list")
+    assert len(client.calls) == 1
+    payload = client.calls[0][1]
+    assert "상품 수: 2개" in payload["text"]
+    assert "ITEM A" in payload["text"] and "ITEM B" in payload["text"]
+    assert len(payload["reply_markup"]["inline_keyboard"]) == 3
+    assert payload["reply_markup"]["inline_keyboard"][1][0]["callback_data"] == "cart:confirm:request-a"

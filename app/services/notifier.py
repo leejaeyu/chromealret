@@ -27,7 +27,20 @@ class TelegramNotifier:
         location = "SHOP > " + (f"{parent} > " if parent else "") + data.get("name", data.get("text", "Unknown"))
         now = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S KST")
         prefix = "[TEST] " if test else ""
-        if event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH"}:
+        if event_type == "NEW_PRODUCT_BATCH":
+            products = [product for product in data.get("products", []) if isinstance(product, dict)]
+            lines = []
+            for index, product in enumerate(products, 1):
+                name = " ".join(str(product.get("name") or "Chrome Hearts 상품").split())
+                price = product.get("price") or "확인 중"
+                lines.append(f"{index:>2}. {name}  |  ${price}")
+            list_name = data.get("name") or data.get("text") or "상품 목록"
+            message = (f"{prefix}📋 Chrome Hearts 상품 목록 발견\n\n"
+                       f"목록: {list_name}\n"
+                       f"상품 수: {len(products)}개\n\n"
+                       + "\n".join(lines)
+                       + "\n\n상품별 장바구니 버튼은 아래에서 선택해주세요.")
+        elif event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH"}:
             title = "🔥" if event_type == "NEW_PRODUCT_PATH" else "🆕"
             page_kind = data.get("page_kind") or ((data.get("product") or {}).get("page_kind") if isinstance(data.get("product"), dict) else "")
             if page_kind == "LIST":
@@ -141,6 +154,33 @@ class TelegramNotifier:
         ])
         keyboard = {"inline_keyboard": rows}
         return self.send_photo(product.get("image_url") or "", caption, keyboard)
+
+    def send_product_list_offer(self, products: list[dict], request_ids: list[str],
+                                list_url: str = "", test: bool = False) -> dict:
+        """Send one compact list message with one cart action per product."""
+        if not self.configured:
+            raise RuntimeError("Telegram is not configured")
+        if len(products) != len(request_ids):
+            raise ValueError("products and request_ids must have the same length")
+        lines = []
+        keyboard = []
+        for index, (product, request_id) in enumerate(zip(products, request_ids), 1):
+            name = " ".join(str(product.get("name") or "Chrome Hearts 상품").split())
+            price = product.get("price") or "확인 중"
+            lines.append(f"{index:>2}. {name}  |  ${price}")
+            row = [{"text": f"✅ {index}번 담기", "callback_data": f"cart:confirm:{request_id}"}]
+            if product.get("url"):
+                row.append({"text": "🔎 상품 보기", "url": product["url"]})
+            keyboard.append(row)
+        title = "📋 Chrome Hearts 상품 목록"
+        if test:
+            title = "[TEST] " + title
+        text = (f"{title}\n\n상품 수: {len(products)}개\n\n"
+                + "\n".join(lines)
+                + "\n\n원하는 상품의 ‘담기’ 버튼을 눌러주세요.")
+        if list_url:
+            keyboard.insert(0, [{"text": "🔗 목록 열기", "url": list_url}])
+        return self.send_message(text, reply_markup={"inline_keyboard": keyboard})
 
     def send_test(self) -> None:
         self.send_event({"new": {"name": "TEST MESSAGE", "parent": None, "url": "https://www.chromehearts.com/"}}, test=True)

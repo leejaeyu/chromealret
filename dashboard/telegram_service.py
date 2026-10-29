@@ -263,6 +263,24 @@ def _cart_product(payload: dict) -> dict | None:
     return product
 
 
+def _cart_products(payload: dict) -> list[dict]:
+    if payload.get("event_type") != "NEW_PRODUCT_BATCH":
+        return []
+    data = payload.get("new") or {}
+    products = []
+    for raw_product in data.get("products") or []:
+        if not isinstance(raw_product, dict):
+            continue
+        if not raw_product.get("url") or not raw_product.get("name") or not raw_product.get("available"):
+            continue
+        product = dict(raw_product)
+        for key in ("page_kind", "list_index", "list_count"):
+            if data.get(key) is not None:
+                product.setdefault(key, data[key])
+        products.append(product)
+    return products
+
+
 def fanout_event(payload: dict, test: bool = False) -> int:
     for admin_user in get_user_model().objects.filter(is_superuser=True):
         _sync_legacy_admin_connection(admin_user)
@@ -285,9 +303,42 @@ def fanout_event(payload: dict, test: bool = False) -> int:
         try:
             token = decrypt_token(connection.encrypted_bot_token)
             notifier = TelegramNotifier(token, connection.chat_id)
-            notifier.send_event(payload, test=test)
             product = _cart_product(payload)
-            if product and not test:
+            products = _cart_products(payload)
+            if products and not test:
+                requests = []
+                list_url = (payload.get("new") or {}).get("page_url") or data_url(payload)
+                for index, product in enumerate(products, 1):
+                    product_id = product.get("master_product_id") or product.get("product_id", "")
+                    product_key = hashlib.sha256(f"{key}|{product_id or index}".encode()).hexdigest()
+                    request, created = CartRequest.objects.get_or_create(
+                        user=profile.user,
+                        event_key=product_key,
+                        defaults={
+                            "connection": connection,
+                            "product_url": product.get("url") or list_url,
+                            "product_id": product_id,
+                            "product_name": product.get("name", ""),
+                            "price": str(product.get("price", "")),
+                            "image_url": product.get("image_url", ""),
+                            "product_payload": product,
+                        },
+                    )
+                    if created:
+                        requests.append((product, str(request.callback_nonce)))
+                if requests:
+                    notifier.send_product_list_offer(
+                        [product for product, _ in requests],
+                        [request_id for _, request_id in requests],
+                        list_url=list_url,
+                        test=test,
+                    )
+            else:
+                # A list is delivered as one table message below.  Direct
+                # detail pages and non-product events keep the original first
+                # alert, followed by the single-product offer when applicable.
+                notifier.send_event(payload, test=test)
+            if product and not products and not test:
                 request, created = CartRequest.objects.get_or_create(
                     user=profile.user,
                     event_key=key,
