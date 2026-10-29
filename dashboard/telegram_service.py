@@ -252,6 +252,14 @@ def _cart_product(payload: dict) -> dict | None:
         return None
     if not product.get("url") or not product.get("name") or not product.get("available"):
         return None
+    # Page-scan context (direct detail vs product list) lives on the event
+    # payload, while the validated product fields live under ``product``.
+    # Carry the context into CartRequest so the second Telegram message can
+    # describe the same discovery path as the first alert.
+    product = dict(product)
+    for key in ("page_kind", "list_index", "list_count"):
+        if data.get(key) is not None:
+            product.setdefault(key, data[key])
     return product
 
 

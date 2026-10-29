@@ -83,3 +83,14 @@ def test_product_alert_names_listing_or_detail_page_kind():
     }})
     assert "상품 목록 (1/2)" in client.calls[0][1]["text"]
     assert "상품 상세페이지" in client.calls[1][1]["text"]
+
+
+def test_product_offer_names_listing_or_detail_page_kind():
+    client = FakeClient()
+    notifier = TelegramNotifier("token", "123", client)
+    base = {"name": "ITEM", "price": "$10", "url": "https://www.chromehearts.com/item.html", "image_url": ""}
+    notifier.send_product_offer({**base, "page_kind": "LIST", "list_index": 2, "list_count": 6}, "list-id")
+    notifier.send_product_offer({**base, "page_kind": "DETAIL"}, "detail-id")
+    assert "상품 목록에서 확인된 상품" in client.calls[0][1]["text"]
+    assert "위치: 상품 목록 2/6" in client.calls[0][1]["text"]
+    assert "상품 상세페이지에서 확인된 상품" in client.calls[1][1]["text"]

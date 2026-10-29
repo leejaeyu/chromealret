@@ -34,14 +34,20 @@ class TelegramNotifier:
                 position = data.get("list_index")
                 total = data.get("list_count")
                 page_label = f"상품 목록 ({position}/{total})" if position and total else "상품 목록"
+                alert_heading = "📋 Chrome Hearts 상품 목록에서 새 상품 발견!"
+                alert_hint = "목록에서 확인된 상품입니다. 상품별로 장바구니 추가 여부를 선택할 수 있습니다."
             elif page_kind == "DETAIL":
                 page_label = "상품 상세페이지"
+                alert_heading = "🛍️ Chrome Hearts 상품 상세페이지 발견!"
+                alert_hint = "바로 확인된 상품입니다. 아래 상품 메시지에서 장바구니 추가 여부를 선택해주세요."
             else:
                 page_label = "상품 페이지"
-            message = (f"{title} {prefix}CHROME HEARTS 새로운 상품 발견!\n\n"
+                alert_heading = f"{title} CHROME HEARTS 새로운 상품 발견!"
+                alert_hint = "상품 상세 정보와 장바구니 추가 버튼을 이어서 보내드립니다."
+            message = (f"{prefix}{alert_heading}\n\n"
                        f"상품명: {data.get('text') or data.get('name', 'Unknown')}\n"
                        f"발견 유형: {page_label}\n발견 경로: {location}\n이벤트: {event_type}\n🕒 발견 시간: {now}\n\n"
-                       "상품 상세 정보와 장바구니 추가 버튼을 이어서 보내드립니다.")
+                       f"{alert_hint}")
         elif event_type in {"NEW_BUTTON", "BUTTON_REAPPEARED"}:
             verb = "재등장" if event_type == "BUTTON_REAPPEARED" else "신규"
             message = (f"🚨 {prefix}CHROME HEARTS 버튼 {verb}!\n\n"
@@ -114,7 +120,17 @@ class TelegramNotifier:
         name = product.get("name") or "Chrome Hearts 상품"
         price = product.get("price") or "확인 중"
         url = product.get("url") or ""
-        caption = (f"🛍️ Chrome Hearts 신규 상품\n\n상품명: {name}\n가격: {price}\n\n"
+        page_kind = product.get("page_kind")
+        if page_kind == "LIST":
+            position = product.get("list_index")
+            total = product.get("list_count")
+            list_label = f"상품 목록 {position}/{total}" if position and total else "상품 목록"
+            intro = f"📋 Chrome Hearts 상품 목록에서 확인된 상품\n\n위치: {list_label}"
+        elif page_kind == "DETAIL":
+            intro = "🛍️ Chrome Hearts 상품 상세페이지에서 확인된 상품"
+        else:
+            intro = "🛍️ Chrome Hearts 신규 상품"
+        caption = (f"{intro}\n\n상품명: {name}\n가격: {price}\n\n"
                    "이 상품을 Chrome Hearts 장바구니에 담으시겠습니까?")
         rows = []
         if url:
