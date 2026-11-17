@@ -53,7 +53,7 @@ export default function DashboardPage() {
   return <main className="dashboard-shell">
     <aside className={`sidebar ${menuOpen ? "open" : ""}`}>
       <div className="sidebar-brand"><span className="brand-symbol">CH</span><div><b>Chrome Hearts</b><small>SHOP MONITOR</small></div></div>
-      <nav><a className="active" href="/dashboard">◎ Overview</a><a href="/notifications">⌁ Notifications</a><a href="/settings/telegram"><img className="telegram-nav-icon" src="/telegram-logo.svg" alt="" />Telegram</a><a href="/account">⚙ Account</a></nav>
+      <nav><a className="active" href="/dashboard">◎ Overview</a><a href="/stock">⌁ Stock History</a><a href="/notifications">⌁ Notifications</a><a href="/settings/telegram"><img className="telegram-nav-icon" src="/telegram-logo.svg" alt="" />Telegram</a><a href="/account">⚙ Account</a></nav>
       <div className="sidebar-bottom"><span className="live-dot" /> monitor service online<br /><small>local control room</small></div>
     </aside>
     <section className="dashboard-main">

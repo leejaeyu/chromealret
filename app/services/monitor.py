@@ -23,13 +23,14 @@ class MonitorService:
                  notifier: TelegramNotifier, interval_seconds: int, source: str,
                  test_notifications: bool = False, page_scanner=None,
                  missing_confirmation_count: int = 2,
-                 notify_disappearances: bool = False) -> None:
+                 notify_disappearances: bool = False, stock_probe=None) -> None:
         self.repo, self.fetcher, self.parser, self.notifier = repo, fetcher, parser, notifier
         self.interval_seconds, self.source = interval_seconds, source
         self.test_notifications = test_notifications
         self.page_scanner = page_scanner
         self.missing_confirmation_count = max(1, missing_confirmation_count)
         self.notify_disappearances = notify_disappearances
+        self.stock_probe = stock_probe
         self._lock = threading.Lock()
 
     def check_once(self, force: bool = False) -> dict:
@@ -66,6 +67,12 @@ class MonitorService:
                         logger.warning("page scan skipped source=%s error=%s", self.source, exc)
                 except Exception as exc:
                     logger.warning("page scan skipped source=%s error=%s", self.source, exc)
+            stock_jobs_queued = 0
+            if self.stock_probe is not None:
+                try:
+                    stock_jobs_queued = self.stock_probe.enqueue_events(page_events)
+                except Exception as exc:
+                    logger.warning("stock probe enqueue skipped error=%s", exc)
             logger.info("menu check parsed source=%s count=%d changes=%s", self.source, len(items), [c.event_type for c in changes])
             self.repo.mark_success(result.etag, result.last_modified, future_iso(self.interval_seconds))
             delivery = self.deliver_outbox()
@@ -75,7 +82,7 @@ class MonitorService:
             has_events = bool(changes or presence_events or page_events)
             return {"result": "BASELINE" if not previous else ("CHANGED" if has_events else "NO_CHANGE"),
                     "menu_count": len(items), "changes": event_payloads,
-                    "delivery": delivery}
+                    "delivery": delivery, "stock_jobs_queued": stock_jobs_queued}
         except Exception as exc:
             logger.exception("menu check failed source=%s", self.source)
             self.repo.mark_failure(str(exc), future_iso(self.interval_seconds))

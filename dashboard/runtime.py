@@ -14,6 +14,7 @@ from app.services.monitor import MonitorService
 from app.services.notifier import TelegramNotifier
 from app.services.page_scan import PageScanService
 from app.services.scheduler import MonitorScheduler
+from app.services.stock_probe import StockProbeService
 from app.testsimulator import Simulator
 from app.telegram import TelegramCommandBot
 from .telegram_service import fanout_event
@@ -63,10 +64,18 @@ class MonitorRuntime:
             "category_interval_seconds": self.settings.category_interval_seconds,
             "detail_interval_seconds": self.settings.detail_interval_seconds,
             "missing_confirmation_count": self.settings.missing_confirmation_count,
+            "stock_check_interval_seconds": self.settings.stock_check_interval_seconds,
         }.items():
             if self.repository.get_setting(key) is None:
                 self.repository.set_setting(key, str(value))
         self.notifier = FanoutNotifier(TelegramNotifier(self.settings.telegram_bot_token, self.settings.telegram_chat_id))
+        stock_probe = None
+        if self.settings.enable_stock_probe:
+            stock_probe = StockProbeService(
+                self.repository, getattr(fetcher, "client", None),
+                interval_seconds=self.settings.stock_check_interval_seconds,
+                quantity_cap=self.settings.stock_quantity_cap,
+            )
         page_scanner = (PageScanService(
             fetcher, PageParser(), self.repository, self.settings.fetch_mode,
             self.settings.missing_confirmation_count,
@@ -80,8 +89,10 @@ class MonitorRuntime:
             page_scanner=page_scanner,
             missing_confirmation_count=self.settings.missing_confirmation_count,
             notify_disappearances=self.settings.notify_disappearances,
+            stock_probe=stock_probe,
         )
-        self.scheduler = MonitorScheduler(self.monitor)
+        self.stock_probe = stock_probe
+        self.scheduler = MonitorScheduler(self.monitor, stock_probe)
         self.simulator = Simulator(self.settings.fixture_path.parent, self.notifier)
         self.bot = TelegramCommandBot(self.settings.telegram_bot_token, self.settings.telegram_allowed_chat_id, self.monitor, self.simulator, self.scheduler)
         self.cart_poller = TelegramCartPoller()

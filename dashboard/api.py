@@ -110,7 +110,7 @@ def me_view(request):
 @api_auth
 def state_view(request):
     runtime = get_runtime()
-    return JsonResponse({"status": runtime.repository.status(), "monitoring": runtime.repository.monitoring_summary(), "menus": [item.payload() for item in runtime.repository.latest_items()], "events": runtime.repository.events(30)})
+    return JsonResponse({"status": runtime.repository.status(), "monitoring": runtime.repository.monitoring_summary(), "stock": runtime.repository.stock_summary(), "menus": [item.payload() for item in runtime.repository.latest_items()], "events": runtime.repository.events(30)})
 
 
 @api_auth
@@ -126,6 +126,16 @@ def events_view(request):
 @api_auth
 def graph_view(request):
     return JsonResponse(get_runtime().repository.graph())
+
+
+@api_auth
+def stock_view(request):
+    try:
+        hours = int(request.GET.get("hours", "168"))
+    except ValueError:
+        hours = 168
+    repository = get_runtime().repository
+    return JsonResponse(repository.stock_history(hours) | {"summary": repository.stock_summary()})
 
 
 @csrf_exempt

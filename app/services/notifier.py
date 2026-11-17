@@ -40,6 +40,27 @@ class TelegramNotifier:
                        f"상품 수: {len(products)}개\n\n"
                        + "\n".join(lines)
                        + "\n\n상품별 장바구니 버튼은 아래에서 선택해주세요.")
+        elif event_type in {"STOCK_CHANGED", "VARIANT_RESTOCKED"}:
+            options = data.get("options") or {}
+            option_text = " / ".join(
+                str(value.get("label") or value.get("value") or key)
+                for key, value in options.items() if isinstance(value, dict)
+            ) or data.get("variant_id", "옵션 미상")
+            if data.get("status") == "EXACT":
+                quantity_text = f"{data.get('quantity')}개"
+            elif data.get("status") == "LOWER_BOUND":
+                quantity_text = f"{data.get('lower_bound')}개 이상"
+            elif data.get("status") == "OUT_OF_STOCK":
+                quantity_text = "0개 (품절)"
+            elif data.get("status") == "UNSTABLE":
+                quantity_text = "변동 중 — 확정 보류"
+            else:
+                quantity_text = "확인 실패"
+            heading = "🟢 옵션 재입고" if event_type == "VARIANT_RESTOCKED" else "📦 옵션 재고 변경"
+            message = (f"{prefix}{heading}\n\n"
+                       f"상품명: {data.get('product_name') or data.get('product_key', 'Unknown')}\n"
+                       f"옵션: {option_text}\n수량: {quantity_text}\n"
+                       f"상태: {data.get('status')}\n🕒 확인 시간: {now}")
         elif event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH"}:
             title = "🔥" if event_type == "NEW_PRODUCT_PATH" else "🆕"
             page_kind = data.get("page_kind") or ((data.get("product") or {}).get("page_kind") if isinstance(data.get("product"), dict) else "")
@@ -84,7 +105,7 @@ class TelegramNotifier:
                        f"🔗 해당 카테고리 바로가기\n{data.get('url') or '링크 없음'}")
         assert self.client is not None
         markup = None
-        if event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH", "RESTOCKED", "PRODUCT_REAPPEARED"} and (data.get("href") or data.get("url")):
+        if event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH", "RESTOCKED", "PRODUCT_REAPPEARED", "STOCK_CHANGED", "VARIANT_RESTOCKED"} and (data.get("href") or data.get("url")):
             markup = {"inline_keyboard": [[{"text": "🔎 상품 보기", "url": data.get("href") or data.get("url")}]]}
         self.send_message(message, reply_markup=markup)
         logger.info("telegram notification sent chat_id=%s test=%s", self.chat_id, test)

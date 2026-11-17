@@ -16,7 +16,7 @@ export default function MobileNav() {
     {open && <button className="mobile-nav-scrim" aria-label="메뉴 닫기" onClick={() => setOpen(false)} />}
     <aside className={`global-mobile-drawer ${open ? "open" : ""}`}>
       <div className="sidebar-brand"><span className="brand-symbol">CH</span><div><b>Chrome Hearts</b><small>SHOP MONITOR</small></div></div>
-      <nav><a href="/dashboard">◎ Overview</a><a href="/notifications">⌁ Notifications</a><a href="/settings/telegram">◌ Telegram</a><a href="/account">⚙ Account</a><button className="mobile-logout" onClick={logout}>↪ 로그아웃</button></nav>
+      <nav><a href="/dashboard">◎ Overview</a><a href="/stock">⌁ Stock History</a><a href="/notifications">⌁ Notifications</a><a href="/settings/telegram">◌ Telegram</a><a href="/account">⚙ Account</a><button className="mobile-logout" onClick={logout}>↪ 로그아웃</button></nav>
     </aside>
   </>;
 }

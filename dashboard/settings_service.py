@@ -19,7 +19,14 @@ RUNTIME_DEFAULTS = {
     "missing_confirmation_count": "2",
     "enable_page_scan": "0",
     "notify_disappearances": "0",
+    "enable_stock_probe": "1",
+    "stock_check_interval_seconds": "180",
+    "stock_quantity_cap": "1000",
 }
+
+
+def _as_bool(value: object) -> bool:
+    return str(value).strip().casefold() in {"1", "true", "yes", "on"}
 
 
 def _safe_settings() -> dict[str, str]:
@@ -27,7 +34,11 @@ def _safe_settings() -> dict[str, str]:
     if str(django_settings.DATABASES["default"]["ENGINE"]).endswith("sqlite3"):
         try:
             with sqlite3.connect(db_name) as connection:
-                rows = connection.execute("SELECT key, value FROM dashboard_monitorsetting WHERE key IN (?, ?, ?, ?, ?, ?, ?)", tuple(RUNTIME_DEFAULTS)).fetchall()
+                placeholders = ",".join("?" for _ in RUNTIME_DEFAULTS)
+                rows = connection.execute(
+                    f"SELECT key, value FROM dashboard_monitorsetting WHERE key IN ({placeholders})",
+                    tuple(RUNTIME_DEFAULTS),
+                ).fetchall()
                 return {key: value for key, value in rows}
         except sqlite3.Error:
             return {}
@@ -64,8 +75,11 @@ def load_runtime_settings(base: Settings) -> Settings:
         category = max(30, int(values.get("category_interval_seconds", base.category_interval_seconds)))
         detail = max(30, int(values.get("detail_interval_seconds", base.detail_interval_seconds)))
         missing = max(1, int(values.get("missing_confirmation_count", base.missing_confirmation_count)))
+        stock_interval = max(30, int(values.get("stock_check_interval_seconds", base.stock_check_interval_seconds)))
+        stock_cap = max(1, int(values.get("stock_quantity_cap", base.stock_quantity_cap)))
     except ValueError:
         interval, category, detail, missing = base.check_interval_seconds, base.category_interval_seconds, base.detail_interval_seconds, base.missing_confirmation_count
+        stock_interval, stock_cap = base.stock_check_interval_seconds, base.stock_quantity_cap
     return replace(
         base,
         fetch_mode=fetch_mode,
@@ -73,8 +87,11 @@ def load_runtime_settings(base: Settings) -> Settings:
         category_interval_seconds=category,
         detail_interval_seconds=detail,
         missing_confirmation_count=missing,
-        enable_page_scan=values.get("enable_page_scan", "1" if base.enable_page_scan else "0") in {"1", "true", "yes", "on"},
-        notify_disappearances=values.get("notify_disappearances", "1" if base.notify_disappearances else "0") in {"1", "true", "yes", "on"},
+        enable_page_scan=_as_bool(values.get("enable_page_scan", base.enable_page_scan)),
+        notify_disappearances=_as_bool(values.get("notify_disappearances", base.notify_disappearances)),
+        enable_stock_probe=_as_bool(values.get("enable_stock_probe", base.enable_stock_probe)),
+        stock_check_interval_seconds=stock_interval,
+        stock_quantity_cap=stock_cap,
     )
 
 

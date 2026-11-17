@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Iterator
 
 from app.models import Change, MenuItem, ObservedElement, snapshot_hash, utc_now
@@ -15,6 +17,7 @@ class Repository:
         self.path = path
         self.connection = sqlite3.connect(path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
         self._schema()
@@ -66,6 +69,41 @@ class Repository:
           reappearance_count INTEGER NOT NULL DEFAULT 0, observation_status TEXT NOT NULL DEFAULT 'KNOWN', stock_status TEXT,
           UNIQUE(page_node_id,identity_key)
         );
+        CREATE TABLE IF NOT EXISTS stock_probe_jobs (
+          id INTEGER PRIMARY KEY, product_key TEXT NOT NULL UNIQUE, product_url TEXT NOT NULL,
+          product_name TEXT, status TEXT NOT NULL DEFAULT 'PENDING', interval_seconds INTEGER NOT NULL DEFAULT 180,
+          next_run_at TEXT NOT NULL, last_started_at TEXT, last_finished_at TEXT,
+          failure_count INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+          activation_episode INTEGER NOT NULL DEFAULT 1, enabled_at TEXT, disabled_at TEXT,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS stock_variants (
+          id INTEGER PRIMARY KEY, product_key TEXT NOT NULL, variant_id TEXT NOT NULL,
+          probe_url TEXT NOT NULL, options_json TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+          first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+          UNIQUE(product_key,variant_id)
+        );
+        CREATE TABLE IF NOT EXISTS stock_observations (
+          id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES stock_probe_jobs(id),
+          product_key TEXT NOT NULL, variant_id TEXT NOT NULL, options_json TEXT NOT NULL,
+          status TEXT NOT NULL, quantity INTEGER, lower_bound INTEGER, quantity_cap INTEGER NOT NULL,
+          source TEXT NOT NULL, error TEXT, activation_episode INTEGER NOT NULL DEFAULT 1,
+          checked_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS stock_tracking_episodes (
+          id INTEGER PRIMARY KEY, product_key TEXT NOT NULL, episode INTEGER NOT NULL,
+          started_at TEXT NOT NULL, ended_at TEXT,
+          UNIQUE(product_key,episode)
+        );
+        CREATE TABLE IF NOT EXISTS stock_product_appearances (
+          id INTEGER PRIMARY KEY, product_key TEXT NOT NULL, appearance_number INTEGER NOT NULL,
+          product_url TEXT NOT NULL, product_name TEXT, started_at TEXT NOT NULL,
+          ended_at TEXT, end_reason TEXT,
+          UNIQUE(product_key,appearance_number)
+        );
+        CREATE INDEX IF NOT EXISTS idx_stock_jobs_due ON stock_probe_jobs(status,next_run_at);
+        CREATE INDEX IF NOT EXISTS idx_stock_observations_variant ON stock_observations(product_key,variant_id,checked_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_stock_appearances_time ON stock_product_appearances(started_at,ended_at);
         """)
         # Lightweight forward-compatible migration for databases created by
         # an earlier development build.
@@ -96,16 +134,55 @@ class Repository:
                 self.connection.execute(f"ALTER TABLE notification_outbox ADD COLUMN {column} TEXT")
             except sqlite3.OperationalError:
                 pass
+        for column, definition in (
+            ("activation_episode", "INTEGER NOT NULL DEFAULT 1"),
+            ("enabled_at", "TEXT"),
+            ("disabled_at", "TEXT"),
+        ):
+            try:
+                self.connection.execute(f"ALTER TABLE stock_probe_jobs ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError:
+                pass
+        try:
+            self.connection.execute(
+                "ALTER TABLE stock_observations ADD COLUMN activation_episode INTEGER NOT NULL DEFAULT 1"
+            )
+        except sqlite3.OperationalError:
+            pass
+        self.connection.execute(
+            "UPDATE stock_probe_jobs SET enabled_at=COALESCE(enabled_at,created_at)"
+        )
+        self.connection.execute(
+            """INSERT OR IGNORE INTO stock_tracking_episodes(product_key,episode,started_at,ended_at)
+               SELECT product_key,activation_episode,COALESCE(enabled_at,created_at),
+                      CASE WHEN status='DISABLED' THEN COALESCE(disabled_at,updated_at) ELSE NULL END
+               FROM stock_probe_jobs"""
+        )
+        # Migrate the earlier episode-shaped history into independent product
+        # appearances. The legacy tables/columns stay in place so existing
+        # SQLite files remain readable without destructive migrations.
+        self.connection.execute(
+            """INSERT OR IGNORE INTO stock_product_appearances(
+                 product_key,appearance_number,product_url,product_name,started_at,ended_at,end_reason)
+               SELECT e.product_key,e.episode,j.product_url,j.product_name,e.started_at,e.ended_at,
+                      CASE WHEN e.ended_at IS NOT NULL THEN 'PRODUCT_DISAPPEARED' ELSE NULL END
+               FROM stock_tracking_episodes e
+               JOIN stock_probe_jobs j ON j.product_key=e.product_key"""
+        )
+        # A process can stop while a worker owns a job. Requeue it on the next
+        # startup instead of leaving the product permanently stuck in RUNNING.
+        self.connection.execute("UPDATE stock_probe_jobs SET status='PENDING' WHERE status='RUNNING'")
         self.connection.commit()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        try:
-            yield self.connection
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
+        with self._lock:
+            try:
+                yield self.connection
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
 
     def get_setting(self, key: str) -> str | None:
         row = self.connection.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -437,6 +514,348 @@ class Repository:
 
     def events(self, limit: int = 50) -> list[dict]:
         return [dict(row) for row in self.connection.execute("SELECT * FROM change_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+    def schedule_stock_probe(self, product_key: str, product_url: str,
+                             product_name: str = "", interval_seconds: int = 180) -> int:
+        """Create a durable job and a numbered appearance for the product."""
+        now = utc_now()
+        with self.transaction() as con:
+            con.execute(
+                """INSERT INTO stock_probe_jobs(
+                   product_key,product_url,product_name,status,interval_seconds,next_run_at,
+                   activation_episode,enabled_at,created_at,updated_at)
+                   VALUES(?,?,?,'PENDING',?,?,1,?,?,?)
+                   ON CONFLICT(product_key) DO UPDATE SET
+                       product_url=excluded.product_url,
+                       product_name=CASE WHEN excluded.product_name<>'' THEN excluded.product_name ELSE stock_probe_jobs.product_name END,
+                       interval_seconds=excluded.interval_seconds,
+                       status=CASE WHEN stock_probe_jobs.status IN ('DISABLED','PRESENCE_CHECK') THEN 'PENDING' ELSE stock_probe_jobs.status END,
+                       next_run_at=CASE WHEN stock_probe_jobs.status IN ('DISABLED','PRESENCE_CHECK') THEN excluded.next_run_at ELSE stock_probe_jobs.next_run_at END,
+                       activation_episode=CASE WHEN stock_probe_jobs.status IN ('DISABLED','PRESENCE_CHECK') THEN stock_probe_jobs.activation_episode+1 ELSE stock_probe_jobs.activation_episode END,
+                       enabled_at=CASE WHEN stock_probe_jobs.status IN ('DISABLED','PRESENCE_CHECK') THEN excluded.enabled_at ELSE stock_probe_jobs.enabled_at END,
+                       disabled_at=CASE WHEN stock_probe_jobs.status IN ('DISABLED','PRESENCE_CHECK') THEN NULL ELSE stock_probe_jobs.disabled_at END,
+                       updated_at=excluded.updated_at""",
+                (product_key, product_url, product_name, max(30, interval_seconds), now, now, now, now),
+            )
+            row = con.execute(
+                "SELECT id,activation_episode,enabled_at,product_url,product_name FROM stock_probe_jobs WHERE product_key=?",
+                (product_key,),
+            ).fetchone()
+            con.execute(
+                """INSERT OR IGNORE INTO stock_product_appearances(
+                     product_key,appearance_number,product_url,product_name,started_at)
+                   VALUES(?,?,?,?,?)""",
+                (product_key, row["activation_episode"], row["product_url"], row["product_name"], row["enabled_at"] or now),
+            )
+            return int(row["id"])
+
+    def disable_stock_probe(self, product_key: str | None = None,
+                            product_url: str | None = None) -> int:
+        """End the current numbered appearance when its shop tab disappears."""
+        if not product_key and not product_url:
+            return 0
+        now = utc_now()
+        clauses = []
+        values: list[str] = []
+        if product_key:
+            clauses.append("product_key=?")
+            values.append(product_key)
+        if product_url:
+            clauses.append("product_url=?")
+            values.append(product_url)
+        where = " OR ".join(clauses)
+        with self.transaction() as con:
+            rows = con.execute(
+                f"SELECT * FROM stock_probe_jobs WHERE ({where}) AND status NOT IN ('DISABLED','PRESENCE_CHECK','IGNORED')",
+                values,
+            ).fetchall()
+            for row in rows:
+                next_check = (
+                    datetime.now(timezone.utc) + timedelta(seconds=max(30, int(row["interval_seconds"])))
+                ).isoformat(timespec="seconds")
+                con.execute(
+                    """UPDATE stock_probe_jobs SET status='DISABLED',disabled_at=?,next_run_at=?,updated_at=?
+                       WHERE id=?""",
+                    (now, next_check, now, row["id"]),
+                )
+                con.execute(
+                    """UPDATE stock_product_appearances SET ended_at=?,end_reason='PRODUCT_DISAPPEARED'
+                       WHERE product_key=? AND appearance_number=? AND ended_at IS NULL""",
+                    (now, row["product_key"], row["activation_episode"]),
+                )
+            return len(rows)
+
+    def claim_due_stock_presence_job(self) -> dict | None:
+        """Lease one disabled product for a single lightweight presence GET."""
+        now = utc_now()
+        with self.transaction() as con:
+            row = con.execute(
+                """SELECT * FROM stock_probe_jobs
+                   WHERE status='DISABLED' AND next_run_at<=?
+                   ORDER BY next_run_at,id LIMIT 1""",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            updated = con.execute(
+                """UPDATE stock_probe_jobs SET status='PRESENCE_CHECK',last_started_at=?,updated_at=?
+                   WHERE id=? AND status='DISABLED'""",
+                (now, now, row["id"]),
+            )
+            return dict(row) if updated.rowcount else None
+
+    def defer_stock_presence(self, job_id: int, error: str | None = None) -> None:
+        now = utc_now()
+        with self.transaction() as con:
+            job = con.execute("SELECT * FROM stock_probe_jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None:
+                return
+            next_check = (
+                datetime.now(timezone.utc) + timedelta(seconds=max(30, int(job["interval_seconds"])))
+            ).isoformat(timespec="seconds")
+            con.execute(
+                """UPDATE stock_probe_jobs SET status='DISABLED',next_run_at=?,last_finished_at=?,
+                   last_error=?,updated_at=? WHERE id=? AND status='PRESENCE_CHECK'""",
+                (next_check, now, (error or "")[:2000] or None, now, job_id),
+            )
+
+    def start_new_stock_appearance(self, job_id: int) -> bool:
+        """Treat a reappearing name as a brand-new numbered shop appearance."""
+        now = utc_now()
+        with self.transaction() as con:
+            job = con.execute("SELECT * FROM stock_probe_jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["status"] not in {"DISABLED", "PRESENCE_CHECK"}:
+                return False
+            appearance_number = int(job["activation_episode"]) + 1
+            con.execute(
+                """UPDATE stock_probe_jobs SET status='PENDING',activation_episode=?,enabled_at=?,
+                   disabled_at=NULL,next_run_at=?,last_error=NULL,updated_at=? WHERE id=?""",
+                (appearance_number, now, now, now, job_id),
+            )
+            con.execute(
+                """INSERT INTO stock_product_appearances(
+                     product_key,appearance_number,product_url,product_name,started_at)
+                   VALUES(?,?,?,?,?)""",
+                (job["product_key"], appearance_number, job["product_url"], job["product_name"], now),
+            )
+            return True
+
+    def claim_due_stock_job(self) -> dict | None:
+        """Atomically claim the oldest due job for the single stock worker."""
+        now = utc_now()
+        with self.transaction() as con:
+            row = con.execute(
+                """SELECT * FROM stock_probe_jobs
+                   WHERE status IN ('PENDING','SCHEDULED','FAILED') AND next_run_at<=?
+                   ORDER BY CASE status WHEN 'SCHEDULED' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,
+                            next_run_at,id LIMIT 1""",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            updated = con.execute(
+                "UPDATE stock_probe_jobs SET status='RUNNING',last_started_at=?,updated_at=? WHERE id=? AND status<>'RUNNING'",
+                (now, now, row["id"]),
+            )
+            return dict(row) if updated.rowcount else None
+
+    def stock_variants(self, product_key: str) -> list[dict]:
+        rows = self.connection.execute(
+            "SELECT * FROM stock_variants WHERE product_key=? AND active=1 ORDER BY id", (product_key,)
+        ).fetchall()
+        return [dict(row) | {"options": json.loads(row["options_json"])} for row in rows]
+
+    def complete_stock_probe(self, job_id: int, variants: list[dict], observations: list[dict],
+                             source: str = "SFCC_PRODUCT_VARIATION") -> list[dict]:
+        """Persist a successful run and emit only real quantity/status changes."""
+        now = utc_now()
+        events: list[dict] = []
+        with self.transaction() as con:
+            job = con.execute("SELECT * FROM stock_probe_jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None:
+                raise ValueError("stock probe job no longer exists")
+            if job["status"] != "RUNNING":
+                return []
+            con.execute("UPDATE stock_variants SET active=0 WHERE product_key=?", (job["product_key"],))
+            for variant in variants:
+                options_json = json.dumps(variant.get("options") or {}, ensure_ascii=False, sort_keys=True)
+                con.execute(
+                    """INSERT INTO stock_variants(product_key,variant_id,probe_url,options_json,active,first_seen_at,last_seen_at)
+                       VALUES(?,?,?,?,1,?,?)
+                       ON CONFLICT(product_key,variant_id) DO UPDATE SET
+                         probe_url=excluded.probe_url,options_json=excluded.options_json,active=1,last_seen_at=excluded.last_seen_at""",
+                    (job["product_key"], variant["variant_id"], variant["probe_url"], options_json, now, now),
+                )
+            for observation in observations:
+                previous = con.execute(
+                    """SELECT * FROM stock_observations
+                       WHERE product_key=? AND variant_id=? AND activation_episode=?
+                       ORDER BY id DESC LIMIT 1""",
+                    (job["product_key"], observation["variant_id"], job["activation_episode"]),
+                ).fetchone()
+                options_json = json.dumps(observation.get("options") or {}, ensure_ascii=False, sort_keys=True)
+                checked_at = observation.get("checked_at") or now
+                con.execute(
+                    """INSERT INTO stock_observations(
+                         job_id,product_key,variant_id,options_json,status,quantity,lower_bound,quantity_cap,
+                         source,error,activation_episode,checked_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (job_id, job["product_key"], observation["variant_id"], options_json,
+                     observation["status"], observation.get("quantity"), observation.get("lower_bound"),
+                     observation["quantity_cap"], source, observation.get("error"),
+                     job["activation_episode"], checked_at),
+                )
+                old_state = None
+                if previous is not None:
+                    old_state = {
+                        "status": previous["status"], "quantity": previous["quantity"],
+                        "lower_bound": previous["lower_bound"],
+                    }
+                new_state = {
+                    "status": observation["status"], "quantity": observation.get("quantity"),
+                    "lower_bound": observation.get("lower_bound"),
+                }
+                if old_state is not None and old_state != new_state:
+                    data = {
+                        "element_type": "STOCK_VARIANT",
+                        "product_key": job["product_key"],
+                        "product_name": job["product_name"],
+                        "variant_id": observation["variant_id"],
+                        "options": observation.get("options") or {},
+                        "status": observation["status"],
+                        "quantity": observation.get("quantity"),
+                        "lower_bound": observation.get("lower_bound"),
+                        "quantity_cap": observation["quantity_cap"],
+                        "page_url": job["product_url"],
+                        "href": job["product_url"],
+                        "checked_at": checked_at,
+                    }
+                    event_type = "VARIANT_RESTOCKED" if old_state.get("quantity") == 0 and (new_state.get("quantity") or new_state.get("lower_bound") or 0) > 0 else "STOCK_CHANGED"
+                    identity = f"stock:{job['product_key']}:{observation['variant_id']}"
+                    self._record_event_locked(con, event_type, identity, old_state, data, source)
+                    events.append({"event_type": event_type, "menu_identity": identity, "old": old_state, "new": data})
+            interval = max(30, int(job["interval_seconds"]))
+            current_time = datetime.now(timezone.utc)
+            try:
+                started_at = datetime.fromisoformat(job["last_started_at"])
+            except (TypeError, ValueError):
+                started_at = current_time
+            # Keep the requested start-to-start cadence. A long probe does
+            # not silently turn a 3-minute monitor into 3 minutes plus its
+            # own runtime; overdue work becomes immediately eligible.
+            next_time = max(current_time, started_at + timedelta(seconds=interval))
+            next_run = next_time.isoformat(timespec="seconds")
+            con.execute(
+                """UPDATE stock_probe_jobs SET status='SCHEDULED',next_run_at=?,last_finished_at=?,
+                   failure_count=0,last_error=NULL,updated_at=? WHERE id=?""",
+                (next_run, now, now, job_id),
+            )
+        return events
+
+    def fail_stock_probe(self, job_id: int, error: str, delay_seconds: int | None = None) -> None:
+        now = utc_now()
+        with self.transaction() as con:
+            job = con.execute("SELECT interval_seconds FROM stock_probe_jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None:
+                return
+            delay = max(30, int(delay_seconds or job["interval_seconds"]))
+            next_run = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="seconds")
+            con.execute(
+                """UPDATE stock_probe_jobs SET status='FAILED',next_run_at=?,last_finished_at=?,
+                   failure_count=failure_count+1,last_error=?,updated_at=?
+                   WHERE id=? AND status='RUNNING'""",
+                (next_run, now, error[:2000], now, job_id),
+            )
+
+    def stock_summary(self) -> dict:
+        job_rows = self.connection.execute(
+            "SELECT status,COUNT(*) AS count FROM stock_probe_jobs GROUP BY status"
+        ).fetchall()
+        latest = self.connection.execute(
+            """SELECT o.* FROM stock_observations o
+               JOIN (SELECT product_key,variant_id,MAX(id) AS id FROM stock_observations GROUP BY product_key,variant_id) x
+                 ON x.id=o.id ORDER BY o.product_key,o.variant_id"""
+        ).fetchall()
+        return {
+            "jobs": {row["status"]: row["count"] for row in job_rows},
+            "interval_seconds": self.get_setting("stock_check_interval_seconds") or "180",
+            "variants": [dict(row) | {"options": json.loads(row["options_json"])} for row in latest],
+        }
+
+    def stock_history(self, hours: int = 168) -> dict:
+        """Return one independent graph record for every numbered appearance."""
+        hours = min(24 * 30, max(1, int(hours)))
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        appearances = self.connection.execute(
+            """SELECT a.*,j.status AS job_status,j.interval_seconds,j.next_run_at,
+                      j.last_finished_at,j.activation_episode AS current_appearance
+               FROM stock_product_appearances a
+               JOIN stock_probe_jobs j ON j.product_key=a.product_key
+               WHERE (a.ended_at IS NULL AND j.status<>'IGNORED')
+                  OR EXISTS(
+                       SELECT 1 FROM stock_observations o
+                       WHERE o.product_key=a.product_key
+                         AND o.activation_episode=a.appearance_number
+                         AND o.checked_at>=?
+                  )
+               ORDER BY CASE WHEN a.ended_at IS NULL AND a.appearance_number=j.activation_episode THEN 0 ELSE 1 END,
+                        a.started_at DESC""",
+            (since,),
+        ).fetchall()
+        products = []
+        for appearance in appearances:
+            observations = self.connection.execute(
+                """SELECT * FROM stock_observations
+                   WHERE product_key=? AND activation_episode=? AND checked_at>=?
+                   ORDER BY checked_at,id LIMIT 50000""",
+                (appearance["product_key"], appearance["appearance_number"], since),
+            ).fetchall()
+            series: dict[str, dict] = {}
+            for row in observations:
+                options = json.loads(row["options_json"])
+                option_labels = [
+                    str(value.get("label") or value.get("value") or key)
+                    for key, value in options.items() if isinstance(value, dict)
+                ]
+                item = series.setdefault(row["variant_id"], {
+                    "variant_id": row["variant_id"],
+                    "label": " / ".join(option_labels) or row["variant_id"],
+                    "options": options,
+                    "points": [],
+                })
+                value = row["quantity"] if row["status"] in {"EXACT", "OUT_OF_STOCK"} else row["lower_bound"]
+                item["points"].append({
+                    "time": row["checked_at"],
+                    "status": row["status"],
+                    "value": value,
+                    "quantity": row["quantity"],
+                    "lower_bound": row["lower_bound"],
+                    "appearance_number": appearance["appearance_number"],
+                })
+            active = (
+                appearance["ended_at"] is None
+                and appearance["appearance_number"] == appearance["current_appearance"]
+                and appearance["job_status"] not in {"DISABLED", "IGNORED", "PRESENCE_CHECK"}
+            )
+            last_observed_at = observations[-1]["checked_at"] if observations else None
+            products.append({
+                "appearance_id": appearance["id"],
+                "tracking_key": f"{appearance['product_key']}#{appearance['appearance_number']}",
+                "product_key": appearance["product_key"],
+                "appearance_number": appearance["appearance_number"],
+                "product_name": appearance["product_name"],
+                "product_url": appearance["product_url"],
+                "status": appearance["job_status"] if active else "ENDED",
+                "active": active,
+                "started_at": appearance["started_at"],
+                "ended_at": appearance["ended_at"],
+                "end_reason": appearance["end_reason"],
+                "interval_seconds": appearance["interval_seconds"],
+                "next_run_at": appearance["next_run_at"] if active else None,
+                "last_finished_at": last_observed_at,
+                "series": list(series.values()),
+            })
+        return {"hours": hours, "products": products}
 
     def close(self) -> None:
         self.connection.close()

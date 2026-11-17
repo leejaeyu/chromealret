@@ -13,6 +13,7 @@ urlpatterns = [
     re_path(r"^menus/?$", api.menus_view),
     re_path(r"^events/?$", api.events_view),
     re_path(r"^graph/?$", api.graph_view),
+    re_path(r"^stock/?$", api.stock_view),
     re_path(r"^check/?$", api.check_view),
     re_path(r"^pause/?$", api.pause_view),
     re_path(r"^resume/?$", api.resume_view),

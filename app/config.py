@@ -24,6 +24,9 @@ class Settings:
     category_interval_seconds: int = 900
     detail_interval_seconds: int = 3600
     notify_disappearances: bool = False
+    enable_stock_probe: bool = True
+    stock_check_interval_seconds: int = 180
+    stock_quantity_cap: int = 1000
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -49,6 +52,10 @@ class Settings:
         detail_interval = int(os.getenv("DETAIL_CHECK_INTERVAL_SECONDS", "3600"))
         if category_interval < 30 or detail_interval < 30:
             raise ValueError("page check intervals must be at least 30 seconds")
+        stock_interval = int(os.getenv("STOCK_CHECK_INTERVAL_SECONDS", "180"))
+        stock_cap = int(os.getenv("STOCK_QUANTITY_CAP", "1000"))
+        if stock_interval < 30 or stock_cap < 1:
+            raise ValueError("stock interval must be at least 30 seconds and quantity cap must be positive")
         return cls(
             fetch_mode=mode,
             check_interval_seconds=interval,
@@ -65,4 +72,7 @@ class Settings:
             category_interval_seconds=category_interval,
             detail_interval_seconds=detail_interval,
             notify_disappearances=os.getenv("NOTIFY_DISAPPEARANCES", "0").strip().lower() in {"1", "true", "yes", "on"},
+            enable_stock_probe=os.getenv("ENABLE_STOCK_PROBE", "1").strip().lower() in {"1", "true", "yes", "on"},
+            stock_check_interval_seconds=stock_interval,
+            stock_quantity_cap=stock_cap,
         )

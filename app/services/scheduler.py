@@ -6,15 +6,31 @@ from .monitor import MonitorService
 
 
 class MonitorScheduler:
-    def __init__(self, monitor: MonitorService) -> None:
+    def __init__(self, monitor: MonitorService, stock_probe=None) -> None:
         self.monitor = monitor
+        self.stock_probe = stock_probe
         self.scheduler = BackgroundScheduler(timezone="UTC")
 
     def start(self) -> None:
         self.scheduler.add_job(self.monitor.check_once, "interval", seconds=self.monitor.interval_seconds,
                                id="shop-monitor", max_instances=1, coalesce=True)
+        # Never block ASGI startup on the first network scan or on a large
+        # notification outbox. The monitor's own lock prevents overlap with
+        # the recurring interval job.
+        self.scheduler.add_job(self.monitor.check_once, id="shop-monitor-initial",
+                               max_instances=1)
+        if self.stock_probe is not None:
+            self.scheduler.add_job(self._run_stock_probe, "interval", seconds=10,
+                                   id="stock-probe-worker", max_instances=1, coalesce=True)
         self.scheduler.start()
-        self.monitor.check_once()
+
+    def _run_stock_probe(self) -> dict:
+        if self.stock_probe is None:
+            return {"result": "DISABLED"}
+        result = self.stock_probe.run_due_once()
+        if result.get("events"):
+            result["delivery"] = self.monitor.deliver_outbox()
+        return result
 
     def set_interval(self, seconds: int) -> None:
         if not 30 <= seconds <= 86400:
