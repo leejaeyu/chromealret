@@ -99,6 +99,18 @@ def test_product_alert_names_listing_or_detail_page_kind():
     assert "상품 상세페이지" in client.calls[1][1]["text"]
 
 
+def test_new_product_alert_includes_current_stock_url():
+    client = FakeClient()
+    stock_url = "http://130.94.29.233:3000/stock"
+    notifier = TelegramNotifier("token", "123", client, stock_dashboard_url=stock_url)
+    notifier.send_event({"event_type": "NEW_PRODUCT", "new": {
+        "text": "BLUE GLITTER HOODIE",
+        "href": "https://www.chromehearts.com/hoodie/blue-glitter-hoodie/item.html",
+        "page_kind": "DETAIL",
+    }})
+    assert f"📈 현재 재고 확인\n{stock_url}" in client.calls[0][1]["text"]
+
+
 def test_product_offer_names_listing_or_detail_page_kind():
     client = FakeClient()
     notifier = TelegramNotifier("token", "123", client)

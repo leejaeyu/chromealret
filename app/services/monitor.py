@@ -67,15 +67,18 @@ class MonitorService:
                         logger.warning("page scan skipped source=%s error=%s", self.source, exc)
                 except Exception as exc:
                     logger.warning("page scan skipped source=%s error=%s", self.source, exc)
+            logger.info("menu check parsed source=%s count=%d changes=%s", self.source, len(items), [c.event_type for c in changes])
+            self.repo.mark_success(result.etag, result.last_modified, future_iso(self.interval_seconds))
+            # Notify immediately on discovery. Stock probing is deliberately
+            # queued only after delivery so a slow measurement can never delay
+            # the new-product alert; the linked dashboard fills in afterward.
+            delivery = self.deliver_outbox()
             stock_jobs_queued = 0
             if self.stock_probe is not None:
                 try:
                     stock_jobs_queued = self.stock_probe.enqueue_events(page_events)
                 except Exception as exc:
                     logger.warning("stock probe enqueue skipped error=%s", exc)
-            logger.info("menu check parsed source=%s count=%d changes=%s", self.source, len(items), [c.event_type for c in changes])
-            self.repo.mark_success(result.etag, result.last_modified, future_iso(self.interval_seconds))
-            delivery = self.deliver_outbox()
             event_payloads = [change.payload() for change in changes]
             event_payloads.extend(presence_events)
             event_payloads.extend(page_events)

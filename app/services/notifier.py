@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import logging
 import json
+import os
 from zoneinfo import ZoneInfo
 import httpx
 
@@ -10,9 +11,15 @@ logger = logging.getLogger(__name__)
 
 
 class TelegramNotifier:
-    def __init__(self, token: str | None, chat_id: str | None, client: httpx.Client | None = None) -> None:
+    def __init__(self, token: str | None, chat_id: str | None, client: httpx.Client | None = None,
+                 stock_dashboard_url: str | None = None) -> None:
         self.token, self.chat_id = token, chat_id
         self.client = client or (httpx.Client(timeout=20) if self.configured else None)
+        self.stock_dashboard_url = (
+            stock_dashboard_url
+            if stock_dashboard_url is not None
+            else os.getenv("STOCK_DASHBOARD_URL", "")
+        ).strip()
 
     @property
     def configured(self) -> bool:
@@ -108,6 +115,10 @@ class TelegramNotifier:
                        f"📂 신규 카테고리: {data.get('name', 'Unknown')}\n"
                        f"📁 위치: {location}\n🕒 발견 시간: {now}\n\n"
                        f"🔗 해당 카테고리 바로가기\n{data.get('url') or '링크 없음'}")
+        if event_type in {
+            "NEW_PRODUCT", "NEW_PRODUCT_PATH", "NEW_PRODUCT_BATCH", "PRODUCT_REAPPEARED",
+        } and self.stock_dashboard_url:
+            message += f"\n\n📈 현재 재고 확인\n{self.stock_dashboard_url}"
         assert self.client is not None
         markup = None
         if event_type in {"NEW_PRODUCT", "NEW_PRODUCT_PATH", "RESTOCKED", "PRODUCT_REAPPEARED", "STOCK_CHANGED", "VARIANT_RESTOCKED"} and (data.get("href") or data.get("url")):
