@@ -113,3 +113,28 @@ body:has(.auth-shell) .global-mobile-menu,body:has(.auth-shell) .global-mobile-d
 .tracking-badge{border-radius:999px}.tracking-badge.is-active{box-shadow:inset 0 0 0 1px #fff8}.range-buttons button{min-width:56px;transition:background-color .18s,color .18s,border-color .18s}.range-buttons button:hover{border-color:#888178;color:#2d2926}.range-buttons button:focus-visible,.stock-heading-actions a:focus-visible{outline:2px solid #b52f38;outline-offset:3px}
 @media(max-width:900px){.stock-card-heading,.stock-chart-frame{padding-left:18px;padding-right:18px}.stock-chart-caption{align-items:flex-start;flex-direction:column;gap:6px}.stock-state-rail{align-items:flex-start}.stock-legend{grid-template-columns:1fr 1fr}.stock-legend-item:nth-child(3n){border-right:1px solid #e6e1d8}.stock-legend-item:nth-child(2n){border-right:0}.stock-legend-item:nth-last-child(-n+3){border-bottom:1px solid #e6e1d8}.stock-legend-item:nth-last-child(-n+2){border-bottom:0}}
 @media(max-width:560px){.stock-legend{grid-template-columns:1fr}.stock-legend-item,.stock-legend-item:nth-child(3n),.stock-legend-item:nth-child(2n){border-right:0}.stock-legend-item:nth-last-child(-n+2){border-bottom:1px solid #e6e1d8}.stock-legend-item:last-child{border-bottom:0}.stock-state-group{align-items:flex-start}.stock-card-heading h2{font-size:22px}}
+
+/* Responsive live-chart treatment: no horizontal canvas, full-width time series. */
+.stock-chart-scroll{overflow:hidden;border-color:#d9d3c9;background:#f8f6f1}
+.stock-chart{display:block;width:100%;min-width:0;height:auto;background:#f8f6f1}
+.chart-plot-bg{fill:none;stroke:#e3ded5;stroke-width:1}
+.chart-grid{stroke:#dcd7ce;stroke-width:1}.chart-grid.vertical{stroke:#e8e3db;stroke-dasharray:3 7}
+.chart-axis{fill:#756f68;font:9px "DM Mono",monospace;font-variant-numeric:tabular-nums}
+.chart-series-line{filter:drop-shadow(0 1px 1px #fff8)}
+.chart-point{opacity:.58;transition:opacity .15s}.chart-point.is-latest,.chart-point:hover{opacity:1}
+.chart-live line{stroke:#938d85;stroke-width:1;stroke-dasharray:2 4}.chart-live text{fill:#6f6962;font:8px "DM Mono",monospace;letter-spacing:.12em}
+.chart-last-value rect{filter:drop-shadow(0 3px 5px #0003)}
+@media(max-width:560px){
+  .stock-chart-frame{padding-left:14px;padding-right:14px;padding-bottom:18px}
+  .stock-chart-scroll{margin-left:-14px;margin-right:-14px;border-left:0;border-right:0}
+  .stock-chart-caption{padding-top:18px}.stock-chart-caption small{line-height:1.5}
+  .stock-state-rail{margin-left:-14px;margin-right:-14px;border-left:0;border-right:0}
+  .stock-legend{grid-template-columns:1fr 1fr}
+  .stock-legend-item,.stock-legend-item:nth-child(3n),.stock-legend-item:nth-child(2n){border-right:1px solid #e6e1d8}
+  .stock-legend-item:nth-child(2n){border-right:0}.stock-legend-item:nth-last-child(-n+2){border-bottom:0}
+}
+@media(max-width:380px){
+  .stock-legend{grid-template-columns:1fr}
+  .stock-legend-item,.stock-legend-item:nth-child(2n){border-right:0}
+  .stock-legend-item:nth-last-child(-n+2){border-bottom:1px solid #e6e1d8}.stock-legend-item:last-child{border-bottom:0}
+}

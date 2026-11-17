@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { loginUrlFor } from "../../lib/authRedirect";
 import { isMeasuredPoint, measuredSegments } from "../../lib/stockChart";
@@ -33,9 +33,7 @@ type Product = {
 type StockResponse = { hours: number; products: Product[] };
 
 const COLORS = ["#b52f38", "#2c6f91", "#a97822", "#4f7b5b", "#765884", "#c1643f", "#343434", "#7d6a5f"];
-const WIDTH = 960;
-const HEIGHT = 390;
-const PAD = { left: 62, right: 86, top: 34, bottom: 54 };
+const DEFAULT_CHART_WIDTH = 960;
 
 function formatDate(value: string | null | undefined) {
   if (!value) return "—";
@@ -52,14 +50,32 @@ function quantityLabel(point?: Point) {
 }
 
 function StockChart({ product }: { product: Product }) {
+  const chartHost = useRef<HTMLDivElement>(null);
+  const [chartWidth, setChartWidth] = useState(DEFAULT_CHART_WIDTH);
+  useEffect(() => {
+    const host = chartHost.current;
+    if (!host) return;
+    const updateWidth = () => setChartWidth(Math.max(300, Math.floor(host.getBoundingClientRect().width)));
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+
+  const compact = chartWidth < 620;
+  const width = chartWidth;
+  const height = compact ? 360 : 420;
+  const basePad = compact
+    ? { left: 43, right: 56, top: 30, bottom: 56 }
+    : { left: 62, right: 88, top: 34, bottom: 56 };
   const allPoints = product.series.flatMap(series => series.points);
   const isExactPoint = (point: Point) => isMeasuredPoint(point);
   const plotSeries = product.series.filter(series => series.points.some(isExactPoint));
   const numeric = plotSeries.flatMap(series => series.points).filter(isExactPoint);
   const lowerBoundSeries = product.series.filter(series => series.points.some(point => point.status === "LOWER_BOUND"));
   const unstableSeries = product.series.filter(series => series.points.at(-1)?.status === "UNSTABLE");
-  const plotTop = lowerBoundSeries.length ? Math.max(98, 46 + lowerBoundSeries.length * 16) : PAD.top;
-  const pad = { ...PAD, top: plotTop };
+  const plotTop = lowerBoundSeries.length ? Math.max(98, 46 + lowerBoundSeries.length * 16) : basePad.top;
+  const pad = { ...basePad, top: plotTop };
   const timestamps = allPoints.map(point => new Date(point.time).getTime()).filter(Number.isFinite);
   const now = Date.now();
   const minTime = Math.min(...timestamps, now - 60_000);
@@ -69,10 +85,11 @@ function StockChart({ product }: { product: Product }) {
   const yMaxRaw = Math.max(1, ...numeric.map(point => Number(point.value)));
   const yStep = yMaxRaw <= 20 ? 5 : yMaxRaw <= 100 ? 20 : yMaxRaw <= 250 ? 50 : yMaxRaw <= 500 ? 100 : 250;
   const yMax = Math.max(yStep * 2, Math.ceil((yMaxRaw * 1.12) / yStep) * yStep);
-  const x = (time: string | number) => pad.left + ((new Date(time).getTime() - minTime) / span) * (WIDTH - pad.left - pad.right);
-  const y = (value: number) => HEIGHT - pad.bottom - (value / yMax) * (HEIGHT - pad.top - pad.bottom);
+  const x = (time: string | number) => pad.left + ((new Date(time).getTime() - minTime) / span) * (width - pad.left - pad.right);
+  const y = (value: number) => height - pad.bottom - (value / yMax) * (height - pad.top - pad.bottom);
   const yTicks = Array.from({ length: Math.floor(yMax / yStep) + 1 }, (_, index) => index * yStep);
-  const xTicks = [0, 1 / 3, 2 / 3, 1].map(rate => minTime + span * rate);
+  const xTickRates = compact ? [0, 0.5, 1] : [0, 1 / 3, 2 / 3, 1];
+  const xTicks = xTickRates.map(rate => minTime + span * rate);
 
   function lowerBoundSegments(points: Point[]) {
     const result: Point[][] = [];
@@ -95,14 +112,17 @@ function StockChart({ product }: { product: Product }) {
       <div className="stock-heading-actions"><span className={`tracking-badge ${product.active ? "is-active" : "is-disabled"}`}>{product.active ? "● ACTIVE" : "■ ENDED"}</span><a href={product.product_url} target="_blank" rel="noreferrer">상품 보기 ↗</a></div>
     </div>
     {!allPoints.length ? <div className="stock-empty">첫 재고 측정을 기다리고 있습니다.</div> : <div className="stock-chart-frame">
-      <div className="stock-chart-caption"><div><span>EXACT INVENTORY</span><b>실측 재고 추이</b></div><small>정확히 확인된 수량만 확대 표시 · 3분 간격</small></div>
+      <div className="stock-chart-caption"><div><span>LIVE INVENTORY</span><b>실측 재고 추이</b></div><small>불안정 값은 제외하고 다음 실측값과 연결 · 3분 간격</small></div>
       {unstableSeries.length > 0 && <div className="stock-state-rail">
         {unstableSeries.length > 0 && <div className="stock-state-group"><span className="stock-state-label">확인 필요</span>{unstableSeries.map(series => <span className="stock-state-item is-unstable" key={series.variant_id}><b>{series.label}</b> 측정 불안정</span>)}</div>}
       </div>}
-      <div className="stock-chart-scroll"><svg className="stock-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={`${product.product_name} 정확 재고 추이`}>
-        <defs>{plotSeries.map((series, index) => { const color = COLORS[product.series.indexOf(series) % COLORS.length]; return <linearGradient key={series.variant_id} id={`fill-${product.appearance_id}-${index}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={color} stopOpacity=".16"/><stop offset="100%" stopColor={color} stopOpacity="0"/></linearGradient>; })}</defs>
+      <div className="stock-chart-scroll" ref={chartHost}><svg className="stock-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${product.product_name} 정확 재고 추이`}>
+        <defs>
+          <linearGradient id={`plot-${product.appearance_id}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#fbfaf6"/><stop offset="100%" stopColor="#f4f1ea"/></linearGradient>
+          {plotSeries.map((series, index) => { const color = COLORS[product.series.indexOf(series) % COLORS.length]; return <linearGradient key={series.variant_id} id={`fill-${product.appearance_id}-${index}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={color} stopOpacity=".22"/><stop offset="100%" stopColor={color} stopOpacity="0"/></linearGradient>; })}
+        </defs>
         {lowerBoundSeries.length > 0 && <g className="chart-lower-bound">
-          <rect x={pad.left} y="14" width={WIDTH - pad.left - pad.right} height={plotTop - 28} rx="4"/>
+          <rect x={pad.left} y="14" width={width - pad.left - pad.right} height={plotTop - 28} rx="4"/>
           <text x={pad.left + 12} y="34" className="chart-lower-bound-title">1,000+ · 정확 수량 확인 불가</text>
           {lowerBoundSeries.map((series, index) => {
             const color = COLORS[product.series.indexOf(series) % COLORS.length];
@@ -113,22 +133,23 @@ function StockChart({ product }: { product: Product }) {
                 {segment.length > 1 && <line x1={x(segment[0].time)} x2={x(segment.at(-1)!.time)} y1={laneY} y2={laneY} stroke={color} className="chart-lower-bound-line"/>}
                 {segment.map((point, pointIndex) => <circle key={pointIndex} cx={x(point.time)} cy={laneY} r="3" fill={color}><title>{series.label} · {quantityLabel(point)} · {formatDate(point.time)}</title></circle>)}
               </g>)}
-              <text x={WIDTH - pad.right - 10} y={laneY + 4} textAnchor="end" className="chart-lower-bound-label" fill={color}>{series.label} ≥{latestBound?.lower_bound?.toLocaleString() ?? "1,000"}</text>
+              <text x={width - pad.right - 10} y={laneY + 4} textAnchor="end" className="chart-lower-bound-label" fill={color}>{series.label} ≥{latestBound?.lower_bound?.toLocaleString() ?? "1,000"}</text>
             </g>;
           })}
         </g>}
-        <rect x={pad.left} y={pad.top} width={WIDTH - pad.left - pad.right} height={HEIGHT - pad.top - pad.bottom} className="chart-plot-bg"/>
-        {yTicks.map(value => <g key={`y-${value}`}><line x1={pad.left} y1={y(value)} x2={WIDTH - pad.right} y2={y(value)} className="chart-grid"/><text x={pad.left - 12} y={y(value) + 4} className="chart-axis" textAnchor="end">{value.toLocaleString()}</text></g>)}
-        {xTicks.map(value => <g key={`x-${value}`}><line x1={x(value)} y1={pad.top} x2={x(value)} y2={HEIGHT - pad.bottom} className="chart-grid vertical"/><text x={x(value)} y={HEIGHT - 18} className="chart-axis" textAnchor="middle">{formatDate(new Date(value).toISOString())}</text></g>)}
-        {!product.active && product.ended_at && <g><line x1={x(product.ended_at)} x2={x(product.ended_at)} y1={pad.top} y2={HEIGHT - pad.bottom} className="episode-break"/><text x={x(product.ended_at) - 5} y={pad.top + 10} className="episode-label" textAnchor="end">종료</text></g>}
+        <rect x={pad.left} y={pad.top} width={width - pad.left - pad.right} height={height - pad.top - pad.bottom} fill={`url(#plot-${product.appearance_id})`} className="chart-plot-bg"/>
+        {yTicks.map(value => <g key={`y-${value}`}><line x1={pad.left} y1={y(value)} x2={width - pad.right} y2={y(value)} className="chart-grid"/><text x={pad.left - 10} y={y(value) + 4} className="chart-axis" textAnchor="end">{value.toLocaleString()}</text></g>)}
+        {xTicks.map(value => <g key={`x-${value}`}><line x1={x(value)} y1={pad.top} x2={x(value)} y2={height - pad.bottom} className="chart-grid vertical"/><text x={x(value)} y={height - 18} className="chart-axis" textAnchor="middle">{formatDate(new Date(value).toISOString())}</text></g>)}
+        {product.active && <g className="chart-live"><line x1={x(maxTime)} x2={x(maxTime)} y1={pad.top} y2={height - pad.bottom}/><text x={x(maxTime) - 6} y={pad.top + 13} textAnchor="end">LIVE</text></g>}
+        {!product.active && product.ended_at && <g><line x1={x(product.ended_at)} x2={x(product.ended_at)} y1={pad.top} y2={height - pad.bottom} className="episode-break"/><text x={x(product.ended_at) - 5} y={pad.top + 10} className="episode-label" textAnchor="end">종료</text></g>}
         {plotSeries.map((series, index) => {
           const color = COLORS[product.series.indexOf(series) % COLORS.length];
           const usablePoints = series.points.filter(isExactPoint);
           const latest = usablePoints.at(-1);
           return <g key={series.variant_id}>
-            {measuredSegments(series.points).map((segment, segmentIndex) => <g key={segmentIndex}>{segment.length > 1 && <polygon fill={`url(#fill-${product.appearance_id}-${index})`} points={`${segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")} ${x(segment.at(-1)!.time)},${HEIGHT - pad.bottom} ${x(segment[0].time)},${HEIGHT - pad.bottom}`}/>}<polyline fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" points={segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")}/></g>)}
-            {usablePoints.map((point, pointIndex) => <circle key={pointIndex} cx={x(point.time)} cy={y(Number(point.value))} r={pointIndex === usablePoints.length - 1 ? 4.5 : 2.8} fill="#fff" stroke={color} strokeWidth={pointIndex === usablePoints.length - 1 ? 3 : 2}><title>{series.label} · {quantityLabel(point)} · {formatDate(point.time)}</title></circle>)}
-            {latest && <g className="chart-last-value" transform={`translate(${Math.min(x(latest.time) + 10, WIDTH - pad.right + 12)},${y(Number(latest.value)) - 11})`}><rect width="58" height="22" rx="3" fill={color}/><text x="29" y="15" textAnchor="middle">{Number(latest.value).toLocaleString()}개</text></g>}
+            {measuredSegments(series.points).map((segment, segmentIndex) => <g key={segmentIndex}>{segment.length > 1 && <polygon fill={`url(#fill-${product.appearance_id}-${index})`} points={`${segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")} ${x(segment.at(-1)!.time)},${height - pad.bottom} ${x(segment[0].time)},${height - pad.bottom}`}/>}<polyline className="chart-series-line" fill="none" stroke={color} strokeWidth={compact ? 2.25 : 2.6} strokeLinejoin="round" strokeLinecap="round" points={segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")}/></g>)}
+            {usablePoints.map((point, pointIndex) => { const isLatest = pointIndex === usablePoints.length - 1; return <circle className={`chart-point${isLatest ? " is-latest" : ""}`} key={pointIndex} cx={x(point.time)} cy={y(Number(point.value))} r={isLatest ? 4.5 : 2.2} fill={isLatest ? color : "#fff"} stroke={color} strokeWidth={isLatest ? 2.5 : 1.7}><title>{series.label} · {quantityLabel(point)} · {formatDate(point.time)}</title></circle>; })}
+            {latest && <g className="chart-last-value" transform={`translate(${Math.min(x(latest.time) + 9, width - pad.right + 9)},${y(Number(latest.value)) - 11})`}><rect width={compact ? 48 : 58} height="22" rx="3" fill={color}/><text x={compact ? 24 : 29} y="15" textAnchor="middle">{Number(latest.value).toLocaleString()}개</text></g>}
           </g>;
         })}
       </svg></div>
