@@ -59,6 +59,9 @@ class MonitorRuntime:
             "browser": BrowserMenuFetcher,
         }[self.settings.fetch_mode]()
         self.repository = Repository(self.settings.database_path)
+        # Archive the pre-cutover queue before any scheduler can deliver it.
+        # The marker makes this a one-time, non-destructive migration.
+        self.repository.archive_pending_notifications_once()
         for key, value in {
             "check_interval_seconds": self.settings.check_interval_seconds,
             "category_interval_seconds": self.settings.category_interval_seconds,

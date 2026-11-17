@@ -22,7 +22,7 @@ class TelegramNotifier:
         if not self.configured:
             raise RuntimeError("Telegram is not configured (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID required)")
         event_type = payload.get("event_type", "NEW_MENU")
-        data = payload.get("new") or {}
+        data = payload.get("new") or payload.get("old") or {}
         parent = data.get("parent") or data.get("parent_section")
         location = "SHOP > " + (f"{parent} > " if parent else "") + data.get("name", data.get("text", "Unknown"))
         now = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S KST")
@@ -98,6 +98,11 @@ class TelegramNotifier:
                        f"대상: {data.get('text') or data.get('name', 'Unknown')}\n"
                        f"이벤트: {event_type}\n🕒 확인 시간: {now}\n\n"
                        "상세 페이지는 아래 버튼에서 열 수 있습니다.")
+        elif event_type in {"PRODUCT_DISAPPEARED", "MENU_DISAPPEARED"}:
+            message = (f"⏹️ {prefix}CHROME HEARTS 상품/탭 종료\n\n"
+                       f"대상: {data.get('text') or data.get('name', 'Unknown')}\n"
+                       f"이벤트: {event_type}\n🕒 확인 시간: {now}\n\n"
+                       "현재 SHOP에서 더 이상 확인되지 않습니다.")
         else:
             message = (f"🚨 {prefix}CHROME HEARTS 신규 SHOP 탭 발견!\n\n"
                        f"📂 신규 카테고리: {data.get('name', 'Unknown')}\n"
@@ -118,7 +123,10 @@ class TelegramNotifier:
             payload["reply_markup"] = reply_markup
         assert self.client is not None
         response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=payload)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(f"Telegram API HTTP {exc.response.status_code}") from None
         data = response.json()
         if not data.get("ok"):
             raise RuntimeError(f"Telegram rejected message: {response.text}")
@@ -216,7 +224,10 @@ class TelegramNotifier:
                    "편안하게 기다려주세요. 좋은 소식을 가장 먼저 전해드리겠습니다.")
         assert self.client is not None
         response = self.client.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json={"chat_id": self.chat_id, "text": message, "disable_web_page_preview": True})
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(f"Telegram API HTTP {exc.response.status_code}") from None
         if not response.json().get("ok"):
             raise RuntimeError(f"Telegram rejected message: {response.text}")
 

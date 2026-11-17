@@ -4,11 +4,33 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from typing import Iterator
+from urllib.parse import urlsplit
 
-from app.models import Change, MenuItem, ObservedElement, snapshot_hash, utc_now
+from app.models import Change, MenuItem, ObservedElement, normalize_name, snapshot_hash, utc_now
+
+
+SILENT_NOTIFICATION_TAB_NAMES = {
+    "baccarat",
+    "scents",
+    "underwear",
+    "boxers & leggings",
+    "intimates",
+    "socks",
+}
+SILENT_NOTIFICATION_PATHS = {
+    "/baccarat",
+    "/scents",
+    "/underwear",
+    "/boxers-leggings",
+    "/intimates",
+    "/socks",
+}
+NOTIFICATION_CUTOVER_KEY = "notification_cutover_hoodie_only_v1"
+MAX_NOTIFICATION_ATTEMPTS = 3
 
 
 class Repository:
@@ -192,6 +214,56 @@ class Repository:
         with self.transaction() as con:
             con.execute("INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", (key, value, utc_now()))
 
+    @staticmethod
+    def _is_silent_notification_context(*records: dict | None) -> bool:
+        """Keep fixed SHOP tabs in history without sending Telegram alerts."""
+        name_keys = {"name", "text", "parent", "parent_name", "parent_section"}
+        url_keys = {"url", "href", "page_url", "source_page", "final_url", "discovered_href"}
+
+        def inspect(value, key: str | None = None) -> bool:
+            if isinstance(value, dict):
+                return any(inspect(child, str(child_key)) for child_key, child in value.items())
+            if isinstance(value, (list, tuple)):
+                return any(inspect(child, key) for child in value)
+            if not isinstance(value, str):
+                return False
+            if key in name_keys and normalize_name(value) in SILENT_NOTIFICATION_TAB_NAMES:
+                return True
+            if key in url_keys:
+                path = (urlsplit(value).path or "/").rstrip("/").casefold() or "/"
+                return any(path == prefix or path.startswith(prefix + "/")
+                           for prefix in SILENT_NOTIFICATION_PATHS)
+            return False
+
+        return any(inspect(record) for record in records if record)
+
+    def archive_pending_notifications_once(self) -> int:
+        """One-time deployment cutover so old failures cannot flood Telegram."""
+        now = utc_now()
+        with self.transaction() as con:
+            marker = con.execute("SELECT 1 FROM settings WHERE key=?", (NOTIFICATION_CUTOVER_KEY,)).fetchone()
+            if marker:
+                return 0
+            rows = con.execute("SELECT event_id FROM notification_outbox WHERE status='PENDING'").fetchall()
+            event_ids = [int(row["event_id"]) for row in rows]
+            con.execute(
+                """UPDATE notification_outbox
+                   SET status='SKIPPED',last_error=?,sent_at=?
+                   WHERE status='PENDING'""",
+                ("Archived before Hoodie-only notification cutover", now),
+            )
+            if event_ids:
+                placeholders = ",".join("?" for _ in event_ids)
+                con.execute(
+                    f"UPDATE change_events SET notification_status='SKIPPED' WHERE id IN ({placeholders})",
+                    event_ids,
+                )
+            con.execute(
+                "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)",
+                (NOTIFICATION_CUTOVER_KEY, str(len(event_ids)), now),
+            )
+            return len(event_ids)
+
     def latest_items(self) -> list[MenuItem]:
         row = self.connection.execute("SELECT id FROM menu_snapshots WHERE status='SUCCESS' ORDER BY id DESC LIMIT 1").fetchone()
         if not row:
@@ -223,7 +295,11 @@ class Repository:
                 if cur.rowcount:
                     event_id = cur.lastrowid
                     event_ids.append(event_id)
-                    if change.event_type == "NEW_MENU":
+                    if (change.event_type == "NEW_MENU"
+                            and not self._is_silent_notification_context(
+                                change.old.payload() if change.old else None,
+                                change.new.payload() if change.new else None,
+                            )):
                         payload = change.payload() | {"event_type": stored_event_type}
                         payload_json = json.dumps(payload, ensure_ascii=False)
                         con.execute("INSERT INTO notification_outbox(event_id,destination,payload,created_at,chat_id,message) VALUES(?,?,?,?,?,?)", (event_id, "telegram", payload_json, now, "telegram", payload_json))
@@ -248,7 +324,7 @@ class Repository:
         if not cur.rowcount:
             return None
         event_id = cur.lastrowid
-        if notify:
+        if notify and not self._is_silent_notification_context(old_data, new_data):
             payload = {"event_type": event_type, "menu_identity": identity, "old": old_data, "new": new_data}
             payload_json = json.dumps(payload, ensure_ascii=False)
             con.execute("INSERT OR IGNORE INTO notification_outbox(event_id,destination,payload,created_at,chat_id,message) VALUES(?,?,?,?,?,?)", (event_id, "telegram", payload_json, now, "telegram", payload_json))
@@ -314,6 +390,10 @@ class Repository:
     def observe_page_elements(self, page_url: str, elements: list[ObservedElement], source: str,
                               confirmation_count: int = 2, page_type: str = "CATEGORY",
                               emit_new: bool = True, notify_disappearances: bool = False) -> list[dict]:
+        # Product tabs are the monitoring boundary. Page controls and ordinary
+        # navigation links change whenever Chrome Hearts adjusts its UI and
+        # must not become inventory events or dashboard counts.
+        elements = [element for element in elements if element.element_type == "PRODUCT"]
         now = utc_now()
         page_identity = f"page:{page_url}"
         events: list[dict] = []
@@ -326,11 +406,20 @@ class Repository:
             else:
                 page_id = page["id"]
                 con.execute("UPDATE monitored_nodes SET node_type=?,last_seen_at=?,last_normal_seen_at=?,presence_state='VISIBLE',suspected_missing_count=0,observation_status='KNOWN' WHERE id=?", (page_type, now, now, page_id))
-                previous = {row["identity_key"]: row for row in con.execute("SELECT * FROM monitored_elements WHERE page_node_id=?", (page_id,)).fetchall()}
+                previous = {
+                    row["identity_key"]: row
+                    for row in con.execute(
+                        "SELECT * FROM monitored_elements WHERE page_node_id=? AND element_type='PRODUCT'",
+                        (page_id,),
+                    ).fetchall()
+                }
             current = {element.identity_key: element for element in elements}
             previous_edges = {
                 (row["target_node_id"], row["edge_type"]): row
-                for row in con.execute("SELECT * FROM monitored_edges WHERE source_node_id=?", (page_id,)).fetchall()
+                for row in con.execute(
+                    "SELECT * FROM monitored_edges WHERE source_node_id=? AND edge_type='PRODUCT_LINK'",
+                    (page_id,),
+                ).fetchall()
             }
             current_edges: set[tuple[int, str]] = set()
             product_nodes_seen_on_page: set[str] = set()
@@ -474,8 +563,22 @@ class Repository:
             summary["elements"].setdefault(row["element_type"], {})[row["presence_state"]] = row["count"]
             if row["presence_state"] == "MISSING":
                 summary["disappeared"] += row["count"]
+        visible_product_ids = set()
+        for row in self.connection.execute(
+            "SELECT identity_key FROM monitored_elements WHERE element_type='PRODUCT' AND presence_state='VISIBLE'"
+        ).fetchall():
+            identity = str(row["identity_key"] or "")
+            if "|product:" in identity:
+                product_id = identity.rsplit("|product:", 1)[1]
+            elif identity.startswith("product:"):
+                product_id = identity.removeprefix("product:")
+            else:
+                product_id = identity
+            if product_id:
+                visible_product_ids.add(product_id)
+        summary["unique_products"] = len(visible_product_ids)
         summary["reappeared"] = int(self.connection.execute(
-            "SELECT COUNT(*) FROM change_events WHERE event_type LIKE '%REAPPEARED'"
+            "SELECT COUNT(*) FROM change_events WHERE event_type IN ('MENU_REAPPEARED','PRODUCT_REAPPEARED')"
         ).fetchone()[0])
         summary["new_product_paths"] = int(self.connection.execute(
             "SELECT COUNT(*) FROM change_events WHERE event_type='NEW_PRODUCT_PATH'"
@@ -500,7 +603,16 @@ class Repository:
             con.execute("UPDATE monitor_status SET paused=? WHERE id=1", (int(paused),))
 
     def pending_outbox(self) -> list[sqlite3.Row]:
-        return self.connection.execute("SELECT o.*,e.event_type,e.new_data_json FROM notification_outbox o JOIN change_events e ON e.id=o.event_id WHERE o.status='PENDING' ORDER BY o.id").fetchall()
+        return self.connection.execute(
+            """SELECT o.*,e.event_type,e.new_data_json
+               FROM notification_outbox o JOIN change_events e ON e.id=o.event_id
+               WHERE o.status='PENDING'
+                 AND e.event_type NOT IN (
+                   'NEW_BUTTON','BUTTON_REAPPEARED','BUTTON_DISAPPEARED',
+                   'NEW_INTERNAL_LINK','LINK_REAPPEARED','LINK_DISAPPEARED','NEW_REVEALED_CONTENT'
+                 )
+               ORDER BY o.id"""
+        ).fetchall()
 
     def outbox_sent(self, outbox_id: int) -> None:
         with self.transaction() as con:
@@ -508,12 +620,33 @@ class Repository:
             con.execute("UPDATE change_events SET notification_status='SENT' WHERE id=(SELECT event_id FROM notification_outbox WHERE id=?)", (outbox_id,))
 
     def outbox_failed(self, outbox_id: int, error: str) -> None:
+        safe_error = re.sub(
+            r"(https://api\.telegram\.org/bot)[^/\s]+",
+            r"\1[REDACTED]",
+            error,
+            flags=re.IGNORECASE,
+        )[:2000]
         with self.transaction() as con:
-            con.execute("UPDATE notification_outbox SET attempt_count=attempt_count+1,last_error=? WHERE id=?", (error[:2000], outbox_id))
+            con.execute(
+                """UPDATE notification_outbox
+                   SET attempt_count=attempt_count+1,
+                       status=CASE WHEN attempt_count+1>=? THEN 'FAILED' ELSE 'PENDING' END,
+                       last_error=?
+                   WHERE id=?""",
+                (MAX_NOTIFICATION_ATTEMPTS, safe_error, outbox_id),
+            )
             con.execute("UPDATE change_events SET notification_status='FAILED' WHERE id=(SELECT event_id FROM notification_outbox WHERE id=?)", (outbox_id,))
 
     def events(self, limit: int = 50) -> list[dict]:
-        return [dict(row) for row in self.connection.execute("SELECT * FROM change_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+        return [dict(row) for row in self.connection.execute(
+            """SELECT * FROM change_events
+               WHERE event_type NOT IN (
+                 'NEW_BUTTON','BUTTON_REAPPEARED','BUTTON_DISAPPEARED',
+                 'NEW_INTERNAL_LINK','LINK_REAPPEARED','LINK_DISAPPEARED','NEW_REVEALED_CONTENT'
+               )
+               ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()]
 
     def schedule_stock_probe(self, product_key: str, product_url: str,
                              product_name: str = "", interval_seconds: int = 180) -> int:

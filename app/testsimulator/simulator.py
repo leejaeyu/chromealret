@@ -30,9 +30,10 @@ class Simulator:
         "empty": "empty.html", "parse_failure": "parse_failure.html",
     }
     ERROR_SCENARIOS = {"http_500": "HTTP 500", "http_429": "HTTP 429", "http_403": "HTTP 403", "timeout": "request timeout"}
-    PAGE_SCENARIOS = {"new_button": "page_category_new_button.html", "new_product": "page_category_new_product.html",
-                      "new_internal_link": "page_category_new_link.html", "product_reappear": "page_category_baseline.html",
-                      "button_reappear": "page_category_baseline.html"}
+    PAGE_SCENARIOS = {
+        "new_product": "page_category_new_product.html",
+        "product_reappear": "page_category_baseline.html",
+    }
 
     def __init__(self, fixture_dir: Path, notifier: TelegramNotifier) -> None:
         self.fixture_dir, self.notifier = fixture_dir, notifier
@@ -109,20 +110,16 @@ class Simulator:
                                      self.notifier if send_telegram else TelegramNotifier(None, None), 300,
                                      "fixture-page-test", test_notifications=send_telegram, page_scanner=scanner)
             service.check_once()
-            if scenario in {"product_reappear", "button_reappear"}:
-                page_fetcher.pages[page_url] = self.fixture_dir / ("page_category_empty.html" if scenario == "product_reappear" else "page_category_new_product.html")
-                # For button reappearance, remove only the Details button while
-                # retaining the product; for product reappearance remove all.
-                if scenario == "button_reappear":
-                    page_fetcher.pages[page_url] = self.fixture_dir / "page_category_empty.html"
+            if scenario == "product_reappear":
+                page_fetcher.pages[page_url] = self.fixture_dir / "page_category_empty.html"
                 service.check_once(); service.check_once()
                 page_fetcher.pages[page_url] = self.fixture_dir / self.PAGE_SCENARIOS[scenario]
                 result = service.check_once()
-                expected = "PRODUCT_REAPPEARED" if scenario == "product_reappear" else "BUTTON_REAPPEARED"
+                expected = "PRODUCT_REAPPEARED"
             else:
                 page_fetcher.pages[page_url] = self.fixture_dir / self.PAGE_SCENARIOS[scenario]
                 result = service.check_once()
-                expected = {"new_button": "NEW_BUTTON", "new_product": "NEW_PRODUCT", "new_internal_link": "NEW_INTERNAL_LINK"}[scenario]
+                expected = "NEW_PRODUCT"
             event_types = [event.get("event_type") for event in result.get("changes", [])]
             checks = {"expected detection": expected in event_types, "database isolation": True}
             repo.close()

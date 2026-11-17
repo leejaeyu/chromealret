@@ -52,7 +52,21 @@ def test_failed_delivery_stays_in_outbox(tmp_path):
     assert result["delivery"]["failed"] == 1
     row = repo.pending_outbox()[0]
     assert row["status"] == "PENDING" and row["attempt_count"] == 1
+    service.deliver_outbox()
+    service.deliver_outbox()
+    assert repo.pending_outbox() == []
+    row = repo.connection.execute("SELECT * FROM notification_outbox").fetchone()
+    assert row["status"] == "FAILED" and row["attempt_count"] == 3
     repo.close()
+
+
+def test_disappearance_notification_is_not_formatted_as_new_tab():
+    client = FakeClient()
+    notifier = TelegramNotifier("token", "123", client)
+    notifier.send_event({"event_type": "MENU_DISAPPEARED", "old": {"name": "Hoodie"}})
+    message = client.calls[0][1]["text"]
+    assert "상품/탭 종료" in message
+    assert "신규 SHOP 탭" not in message
 
 
 def test_each_product_gets_its_own_short_cart_offer():
