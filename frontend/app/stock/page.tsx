@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { loginUrlFor } from "../../lib/authRedirect";
+import { isMeasuredPoint, measuredSegments } from "../../lib/stockChart";
 
 type Point = {
   time: string;
@@ -52,7 +53,7 @@ function quantityLabel(point?: Point) {
 
 function StockChart({ product }: { product: Product }) {
   const allPoints = product.series.flatMap(series => series.points);
-  const isExactPoint = (point: Point) => typeof point.value === "number" && (point.status === "EXACT" || point.status === "OUT_OF_STOCK");
+  const isExactPoint = (point: Point) => isMeasuredPoint(point);
   const plotSeries = product.series.filter(series => series.points.some(isExactPoint));
   const numeric = plotSeries.flatMap(series => series.points).filter(isExactPoint);
   const lowerBoundSeries = product.series.filter(series => series.points.some(point => point.status === "LOWER_BOUND"));
@@ -72,21 +73,6 @@ function StockChart({ product }: { product: Product }) {
   const y = (value: number) => HEIGHT - pad.bottom - (value / yMax) * (HEIGHT - pad.top - pad.bottom);
   const yTicks = Array.from({ length: Math.floor(yMax / yStep) + 1 }, (_, index) => index * yStep);
   const xTicks = [0, 1 / 3, 2 / 3, 1].map(rate => minTime + span * rate);
-
-  function segments(points: Point[]) {
-    const result: Point[][] = [];
-    let current: Point[] = [];
-    for (const point of points) {
-      if (!isExactPoint(point)) {
-        if (current.length) result.push(current);
-        current = [];
-      } else {
-        current.push(point);
-      }
-    }
-    if (current.length) result.push(current);
-    return result;
-  }
 
   function lowerBoundSegments(points: Point[]) {
     const result: Point[][] = [];
@@ -140,7 +126,7 @@ function StockChart({ product }: { product: Product }) {
           const usablePoints = series.points.filter(isExactPoint);
           const latest = usablePoints.at(-1);
           return <g key={series.variant_id}>
-            {segments(series.points).map((segment, segmentIndex) => <g key={segmentIndex}>{segment.length > 1 && <polygon fill={`url(#fill-${product.appearance_id}-${index})`} points={`${segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")} ${x(segment.at(-1)!.time)},${HEIGHT - pad.bottom} ${x(segment[0].time)},${HEIGHT - pad.bottom}`}/>}<polyline fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" points={segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")}/></g>)}
+            {measuredSegments(series.points).map((segment, segmentIndex) => <g key={segmentIndex}>{segment.length > 1 && <polygon fill={`url(#fill-${product.appearance_id}-${index})`} points={`${segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")} ${x(segment.at(-1)!.time)},${HEIGHT - pad.bottom} ${x(segment[0].time)},${HEIGHT - pad.bottom}`}/>}<polyline fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" points={segment.map(point => `${x(point.time)},${y(Number(point.value))}`).join(" ")}/></g>)}
             {usablePoints.map((point, pointIndex) => <circle key={pointIndex} cx={x(point.time)} cy={y(Number(point.value))} r={pointIndex === usablePoints.length - 1 ? 4.5 : 2.8} fill="#fff" stroke={color} strokeWidth={pointIndex === usablePoints.length - 1 ? 3 : 2}><title>{series.label} · {quantityLabel(point)} · {formatDate(point.time)}</title></circle>)}
             {latest && <g className="chart-last-value" transform={`translate(${Math.min(x(latest.time) + 10, WIDTH - pad.right + 12)},${y(Number(latest.value)) - 11})`}><rect width="58" height="22" rx="3" fill={color}/><text x="29" y="15" textAnchor="middle">{Number(latest.value).toLocaleString()}개</text></g>}
           </g>;
