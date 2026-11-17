@@ -110,6 +110,56 @@ def test_changed_quantity_emits_one_stock_event(tmp_path: Path):
     assert result["events"][0]["event_type"] == "STOCK_CHANGED"
     assert result["events"][0]["new"]["quantity"] == 4
     assert result["events"][0]["new"]["options"]["length"]["label"] == "Short"
+    assert repo.pending_outbox() == []
+    repo.close()
+
+
+def test_variant_restock_is_recorded_without_telegram_notification(tmp_path: Path):
+    repo = Repository(tmp_path / "monitor.db")
+    client = GenericOptionClient()
+    client.stock["SHORT"] = 0
+    job_id = repo.schedule_stock_probe("MASTER", PRODUCT_URL, "Generic Item", 180)
+    service = StockProbeService(repo, client, quantity_cap=8, request_interval_seconds=0)
+    assert service.run_due_once()["result"] == "SUCCESS"
+
+    client.stock["SHORT"] = 1
+    with repo.transaction() as con:
+        con.execute(
+            "UPDATE stock_probe_jobs SET status='PENDING',next_run_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+            (job_id,),
+        )
+    result = service.run_due_once()
+
+    assert result["events"][0]["event_type"] == "VARIANT_RESTOCKED"
+    assert repo.pending_outbox() == []
+    assert repo.connection.execute(
+        "SELECT COUNT(*) FROM change_events WHERE event_type='VARIANT_RESTOCKED'"
+    ).fetchone()[0] == 1
+    repo.close()
+
+
+def test_startup_archives_legacy_pending_stock_notifications(tmp_path: Path):
+    repo = Repository(tmp_path / "monitor.db")
+    now = "2026-01-01T00:00:00+00:00"
+    with repo.transaction() as con:
+        event_id = con.execute(
+            """INSERT INTO change_events(
+                 event_type,menu_identity,detected_at,source,notification_status)
+               VALUES('STOCK_CHANGED','stock:legacy',?,'legacy','PENDING')""",
+            (now,),
+        ).lastrowid
+        con.execute(
+            """INSERT INTO notification_outbox(event_id,destination,payload,created_at)
+               VALUES(?,'telegram','{}',?)""",
+            (event_id, now),
+        )
+
+    assert repo.archive_pending_stock_notifications() == 1
+    assert repo.pending_outbox() == []
+    row = repo.connection.execute("SELECT status,last_error FROM notification_outbox").fetchone()
+    assert row["status"] == "SKIPPED"
+    assert "stock Telegram notifications disabled" in row["last_error"]
+    assert repo.archive_pending_stock_notifications() == 0
     repo.close()
 
 

@@ -31,6 +31,11 @@ SILENT_NOTIFICATION_PATHS = {
 }
 NOTIFICATION_CUTOVER_KEY = "notification_cutover_hoodie_only_v1"
 MAX_NOTIFICATION_ATTEMPTS = 3
+SILENT_NOTIFICATION_EVENT_TYPES = {
+    "RESTOCKED",
+    "STOCK_CHANGED",
+    "VARIANT_RESTOCKED",
+}
 
 
 class Repository:
@@ -264,6 +269,35 @@ class Repository:
             )
             return len(event_ids)
 
+    def archive_pending_stock_notifications(self) -> int:
+        """Discard legacy stock alerts before the scheduler can deliver them."""
+        now = utc_now()
+        with self.transaction() as con:
+            rows = con.execute(
+                """SELECT o.id,o.event_id
+                   FROM notification_outbox o
+                   JOIN change_events e ON e.id=o.event_id
+                   WHERE o.status='PENDING'
+                     AND e.event_type IN ('RESTOCKED','STOCK_CHANGED','VARIANT_RESTOCKED')"""
+            ).fetchall()
+            if not rows:
+                return 0
+            outbox_ids = [int(row["id"]) for row in rows]
+            event_ids = [int(row["event_id"]) for row in rows]
+            outbox_marks = ",".join("?" for _ in outbox_ids)
+            event_marks = ",".join("?" for _ in event_ids)
+            con.execute(
+                f"""UPDATE notification_outbox
+                    SET status='SKIPPED',last_error=?,sent_at=?
+                    WHERE id IN ({outbox_marks})""",
+                ["Automatic stock Telegram notifications disabled", now, *outbox_ids],
+            )
+            con.execute(
+                f"UPDATE change_events SET notification_status='SKIPPED' WHERE id IN ({event_marks})",
+                event_ids,
+            )
+            return len(outbox_ids)
+
     def latest_items(self) -> list[MenuItem]:
         row = self.connection.execute("SELECT id FROM menu_snapshots WHERE status='SUCCESS' ORDER BY id DESC LIMIT 1").fetchone()
         if not row:
@@ -324,7 +358,9 @@ class Repository:
         if not cur.rowcount:
             return None
         event_id = cur.lastrowid
-        if notify and not self._is_silent_notification_context(old_data, new_data):
+        if (notify
+                and event_type not in SILENT_NOTIFICATION_EVENT_TYPES
+                and not self._is_silent_notification_context(old_data, new_data)):
             payload = {"event_type": event_type, "menu_identity": identity, "old": old_data, "new": new_data}
             payload_json = json.dumps(payload, ensure_ascii=False)
             con.execute("INSERT OR IGNORE INTO notification_outbox(event_id,destination,payload,created_at,chat_id,message) VALUES(?,?,?,?,?,?)", (event_id, "telegram", payload_json, now, "telegram", payload_json))

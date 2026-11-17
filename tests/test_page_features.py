@@ -163,6 +163,11 @@ def test_product_stock_transition_emits_restocked(tmp_path: Path):
     repo.observe_page_elements(sold_out.page_url, [sold_out], "fixture")
     events = repo.observe_page_elements(available.page_url, [available], "fixture")
     assert [event["event_type"] for event in events] == ["RESTOCKED"]
+    assert repo.connection.execute(
+        """SELECT COUNT(*) FROM notification_outbox o
+           JOIN change_events e ON e.id=o.event_id
+           WHERE e.event_type='RESTOCKED'"""
+    ).fetchone()[0] == 0
     repo.close()
 
 
