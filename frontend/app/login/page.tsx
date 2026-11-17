@@ -2,6 +2,7 @@
 
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
+import { safeNextPath } from "../../lib/authRedirect";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -23,7 +24,8 @@ export default function LoginPage() {
         if (data.approval_status === "PENDING") { router.replace("/pending"); return; }
         throw new Error(data.detail || "로그인에 실패했습니다.");
       }
-      router.replace("/dashboard");
+      const requestedPath = new URLSearchParams(window.location.search).get("next");
+      router.replace(safeNextPath(requestedPath));
     } catch (err) {
       setError(err instanceof Error ? err.message : "로그인에 실패했습니다.");
     } finally { setLoading(false); }

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import { loginUrlFor } from "../../lib/authRedirect";
 
 type Point = {
   time: string;
@@ -159,7 +160,10 @@ export default function StockPage() {
   const load = useCallback(async () => {
     try {
       const response = await fetch(`/api/stock/?hours=${hours}`, { credentials: "include" });
-      if (response.status === 401) return router.replace("/login");
+      if (response.status === 401) {
+        const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        return router.replace(loginUrlFor(returnTo));
+      }
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || "재고 기록을 불러오지 못했습니다.");
       setData(body); setError("");
