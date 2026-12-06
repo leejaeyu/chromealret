@@ -13,6 +13,8 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.database import Repository
+from app.parsers import PageParser
+from app.models import ObservedElement
 
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,7 @@ class StockProbeService:
         self._last_request_at = 0.0
         self._request_count = 0
         self._blocked_until = 0.0
+        self._worker_round = 0
 
     def enqueue_events(self, events: list[dict]) -> int:
         """Apply product appearance events to the durable tracking lifecycle."""
@@ -91,6 +94,14 @@ class StockProbeService:
         try:
             if time.monotonic() < self._blocked_until:
                 return {"result": "CIRCUIT_OPEN"}
+            self._worker_round += 1
+            # Reserve capacity for disappeared products even while an active
+            # product repeatedly fails or the initial queue is large.
+            if self._worker_round % 6 == 0:
+                presence_job = self.repository.claim_due_stock_presence_job()
+                if presence_job is not None:
+                    self._request_count = 0
+                    return self._check_presence(presence_job)
             job = self.repository.claim_due_stock_job()
             if job is None:
                 presence_job = self.repository.claim_due_stock_presence_job()
@@ -112,10 +123,8 @@ class StockProbeService:
             except StockProbeError as exc:
                 if exc.circuit_seconds:
                     self._blocked_until = time.monotonic() + exc.circuit_seconds
-                if exc.code in {"HTTP_404", "HTTP_410"}:
-                    self.repository.disable_stock_probe(job["product_key"], job["product_url"])
-                    logger.info("stock probe disabled missing product=%s", job["product_key"])
-                    return {"result": "DISABLED", "job_id": job["id"], "reason": exc.code}
+                # Only the presence scanner ends an appearance, after two
+                # independent observations. A failed quantity request cannot.
                 delay = exc.circuit_seconds or self.interval_seconds
                 self.repository.fail_stock_probe(job["id"], str(exc), delay)
                 logger.warning("stock probe failed product=%s error=%s", job["product_key"], exc)
@@ -130,11 +139,29 @@ class StockProbeService:
     def _check_presence(self, job: dict) -> dict:
         try:
             html = self._get_text(str(job["product_url"]))
-            if not self._variation_urls_from_html(html, str(job["product_url"])):
-                self.repository.defer_stock_presence(job["id"], "NO_VARIATION_URL")
+            details = PageParser().extract_product_details_many(html, str(job["product_url"]))
+            found = any(str(p.get("master_product_id") or p.get("product_id")) == str(job["product_key"]) for p in details)
+            seeds = self._variation_urls_from_html(html, str(job["product_url"]))
+            matching_seed = not details and any(
+                dict(parse_qsl(urlsplit(url).query)).get("pid") == str(job["product_key"])
+                for url in seeds
+            )
+            if not found and not matching_seed:
+                self.repository.defer_stock_presence(job["id"], "PRODUCT_NOT_CONFIRMED")
                 return {"result": "STILL_DISABLED", "job_id": job["id"]}
             self.repository.start_new_stock_appearance(job["id"])
-            return {"result": "NEW_APPEARANCE", "job_id": job["id"]}
+            events = []
+            if found:
+                product = next(p for p in details if str(p.get("master_product_id") or p.get("product_id")) == str(job["product_key"]))
+                url = str(job["product_url"])
+                element = ObservedElement(
+                    url, "PRODUCT", f"product-detail:{url}|product:{job['product_key']}",
+                    product.get("name") or job["product_key"], url,
+                    "PRODUCT_DETAIL", "PAGE_NAVIGATION", "PRODUCT",
+                    payload_extra={"product": product, "master_product_id": job["product_key"], "page_kind": "DETAIL"},
+                )
+                events = self.repository.observe_page_elements(url, [element], "stock-presence")
+            return {"result": "NEW_APPEARANCE", "job_id": job["id"], "events": events}
         except StockProbeError as exc:
             if exc.circuit_seconds:
                 self._blocked_until = time.monotonic() + exc.circuit_seconds
@@ -150,6 +177,19 @@ class StockProbeService:
             raise StockProbeError("INVALID_PRODUCT_URL", product_url)
         html = self._get_text(product_url)
         seeds = self._variation_urls_from_html(html, product_url)
+        # Simple/one-size products have no swatch URLs. Derive the read-only
+        # sibling route only from this page's own SFCC cart endpoint and PID.
+        if not seeds:
+            soup = BeautifulSoup(html, "html.parser")
+            root = soup.select_one(".product-detail[data-pid]")
+            cart = soup.select_one("input.add-to-cart-url[value]")
+            if root and str(root.get("data-pid")) == str(job["product_key"]) and cart:
+                endpoint = urljoin(product_url, str(cart.get("value")))
+                parts = urlsplit(endpoint)
+                if parts.hostname == self.ALLOWED_HOST and parts.path.endswith("/Cart-AddProduct"):
+                    seeds.append(urlunsplit((parts.scheme, parts.netloc,
+                        parts.path.removesuffix("/Cart-AddProduct") + self.VARIATION_PATH_SUFFIX,
+                        urlencode({"pid": job["product_key"]}), "")))
         for variant in self.repository.stock_variants(job["product_key"]):
             if self._is_variation_url(variant["probe_url"]):
                 seeds.append(variant["probe_url"])
@@ -176,7 +216,11 @@ class StockProbeService:
                     queue.append(self._quantity_url(linked_url, 1))
             variant_id = str(product.get("id") or "").strip()
             options = self._selected_options(product)
-            if not variant_id or str(product.get("productType") or "").casefold() != "variant" or not options:
+            product_type = str(product.get("productType") or "").casefold()
+            simple = (product_type in {"simple", "standard", "variant"}
+                      and not product.get("variationAttributes")
+                      and variant_id == str(job["product_key"]))
+            if not variant_id or not (simple or (product_type == "variant" and options)):
                 continue
             if len(variants) >= self.max_variants and variant_id not in variants:
                 raise StockProbeError("VARIANT_LIMIT", f"more than {self.max_variants} variants")
@@ -250,7 +294,7 @@ class StockProbeService:
             raise StockProbeError("QUANTITY_CHANGED", f"requested {quantity}, got {selected_quantity}")
         if self._selected_options(product) != options:
             raise StockProbeError("OPTIONS_CHANGED", f"variant {variant_id} resolved to different options")
-        if product.get("online") is False or product.get("readyToOrder") is not True:
+        if product.get("online") is False or (product.get("readyToOrder") is not True and product.get("available") is not False):
             raise StockProbeError("NOT_ORDER_READY", f"variant {variant_id} is not order-ready")
         if not isinstance(product.get("available"), bool):
             raise StockProbeError("INVALID_AVAILABILITY", "response has no boolean available field")
