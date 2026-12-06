@@ -81,7 +81,8 @@ before restarting the services.
 
 ### 4. Verify after deployment
 
-The expected production URL is [http://130.94.29.233:3000/login](http://130.94.29.233:3000/login).
+The standard production URL is [http://130.94.29.233/login](http://130.94.29.233/login).
+Port 3000 remains available for compatibility; both ports serve the same frontend.
 Check all of the following before calling the deployment complete:
 
 ```bash
