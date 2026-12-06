@@ -37,9 +37,18 @@ git commit -m "feat: describe the verified change"
 git log -1 --oneline
 ```
 
-The current repository uses `main`. There is not yet a GitHub/GitLab `origin`, so the
-current deployment path transfers the local committed tree directly over SSH. When a
-remote is added later, push `main` first and keep the same server-side Compose checks.
+The repository uses `main` with `origin` at
+<https://github.com/leejaeyu/chromealret.git>. After committing verified changes, push:
+
+```powershell
+git push origin main
+```
+
+Pushing to GitHub does not deploy the server. Deployment still transfers the local
+committed tree directly over SSH and requires the server-side Compose checks below.
+The GitHub repository is public: keep credentials, runtime databases, logs, and raw
+research captures out of Git. Raw captures under `docs/research/captures/` are ignored
+because downloaded HTML can contain embedded keys or session-specific values.
 
 ### 3. Deploy when the user says “서버에 배포해”
 

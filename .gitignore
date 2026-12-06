@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .probe/
+docs/research/captures/
 data/*.db
 data/*.db-*
 data/*.sqlite3
