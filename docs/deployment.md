@@ -97,7 +97,8 @@ snapshots, connections, or notification history to force rediscovery.
 
 ### 4. Verify after deployment
 
-The expected production URL is [http://130.94.29.233:3000/login](http://130.94.29.233:3000/login).
+The standard production URL is [http://130.94.29.233/login](http://130.94.29.233/login).
+Port 3000 remains available for compatibility; both ports serve the same frontend.
 Check all of the following before calling the deployment complete:
 
 ```bash
@@ -184,3 +185,11 @@ backend starts. The backend process also starts a daemon cart poller that reads 
 callback updates for connected member bots. Preserve `data/django.sqlite3` and
 `data/django_secret.key` across deployments; replacing either will disconnect or
 make stored Telegram/Chrome Hearts secrets undecryptable.
+
+### Request latency and memory
+
+Run a single Gunicorn process with four gthread request threads. Multiple worker processes would each start a monitor and Telegram poller. Threads allow login/status requests to proceed while a manual check waits for upstream pages. Access logs record method, path, status and elapsed seconds without query strings or credentials.
+
+The UI fonts are bundled by next/font at build time and served by this application; browsers do not fetch Google Fonts during page navigation. Build hosts require access to Google Fonts.
+
+Check free -h, swapon --show, vmstat 1 5 and /proc/pressure/memory before changing swap. This server already has approximately 4 GB swap; increasing swap is not a substitute for physical RAM or a remedy for network/request queue latency.

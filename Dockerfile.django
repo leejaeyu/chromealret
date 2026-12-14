@@ -15,4 +15,6 @@ RUN mkdir -p data logs
 ENV PYTHONUNBUFFERED=1 DJANGO_SETTINGS_MODULE=django_backend.settings
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)"
-CMD ["sh", "-c", "python manage.py migrate --noinput && python -m gunicorn django_backend.wsgi:application --bind 0.0.0.0:8000 --workers 1 --timeout 120"]
+# Keep one process (one monitor/cart poller), but serve requests concurrently
+# so a manual network scan cannot hold up login and dashboard requests.
+CMD ["sh", "-c", "python manage.py migrate --noinput && python -m gunicorn django_backend.wsgi:application --bind 0.0.0.0:8000 --workers 1 --worker-class gthread --threads 4 --timeout 120 --access-logfile - --access-logformat '%(m)s %(U)s %(s)s %(L)s'"]

@@ -1,5 +1,9 @@
 import "./globals.css";
 import MobileNav from "../components/MobileNav";
+import { Inter, DM_Mono } from "next/font/google";
+
+const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
+const mono = DM_Mono({ subsets: ["latin"], weight: ["400", "500"], variable: "--font-dm-mono", display: "swap" });
 
 export const metadata = {
   title: "Chrome Hearts / SHOP Monitor",
@@ -14,5 +18,5 @@ export const viewport = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="ko"><body><MobileNav />{children}</body></html>;
+  return <html lang="ko" className={`${inter.variable} ${mono.variable}`}><body><MobileNav />{children}</body></html>;
 }

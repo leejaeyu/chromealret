@@ -28,6 +28,7 @@ type Product = {
   end_reason: string | null;
   next_run_at: string | null;
   last_finished_at: string | null;
+  last_error?: string | null;
   series: Series[];
 };
 type StockResponse = { hours: number; products: Product[] };
@@ -111,7 +112,8 @@ function StockChart({ product }: { product: Product }) {
       <div><p className="eyebrow">PRODUCT / {product.product_key} · APPEARANCE #{product.appearance_number}</p><h2>{product.product_name || product.product_key} <small>#{product.appearance_number}</small></h2><p className="stock-meta">등장 {formatDate(product.started_at)} · {product.active ? `다음 검사 ${formatDate(product.next_run_at)}` : `종료 ${formatDate(product.ended_at)}`}</p></div>
       <div className="stock-heading-actions"><span className={`tracking-badge ${product.active ? "is-active" : "is-disabled"}`}>{product.active ? "● ACTIVE" : "■ ENDED"}</span><a href={product.product_url} target="_blank" rel="noreferrer">상품 보기 ↗</a></div>
     </div>
-    {!allPoints.length ? <div className="stock-empty">첫 재고 측정을 기다리고 있습니다.</div> : <div className="stock-chart-frame">
+    {product.last_error && <p className="stock-error">재고 확인 실패: {product.last_error} · 수량을 품절로 간주하지 않습니다.</p>}
+    {!allPoints.length ? <div className="stock-empty">{product.active ? (product.last_error ? "수량 확인 불가 · 다음 검사에서 다시 시도합니다." : "첫 재고 측정을 기다리고 있습니다.") : "이 등장 회차에는 측정된 재고가 없습니다."}</div> : <div className="stock-chart-frame">
       <div className="stock-chart-caption"><div><span>LIVE INVENTORY</span><b>실측 재고 추이</b></div><small>불안정 값은 제외하고 다음 실측값과 연결 · 3분 간격</small></div>
       {unstableSeries.length > 0 && <div className="stock-state-rail">
         {unstableSeries.length > 0 && <div className="stock-state-group"><span className="stock-state-label">확인 필요</span>{unstableSeries.map(series => <span className="stock-state-item is-unstable" key={series.variant_id}><b>{series.label}</b> 측정 불안정</span>)}</div>}
@@ -154,7 +156,7 @@ function StockChart({ product }: { product: Product }) {
         })}
       </svg></div>
       <div className="stock-legend">{product.series.map((series, index) => { const latest = series.points.at(-1); return <div key={series.variant_id} className="stock-legend-item"><i style={{background: COLORS[index % COLORS.length]}}/><b>{series.label}</b><span className={latest?.status === "UNSTABLE" ? "is-unstable" : ""}>{quantityLabel(latest)}</span><small>{formatDate(latest?.time)}</small></div>; })}</div>
-      {!product.active && <p className="episode-note">이 등장 건은 상품 탭이 사라진 시점에 종료되었습니다. 같은 이름이 다시 등장하면 새 번호와 새 그래프로 기록됩니다.</p>}
+      {!product.active && <p className="episode-note">상품 소실이 확인되어 종료된 회차입니다. 같은 상품이 다시 등장하면 새 번호와 새 그래프로 기록됩니다.</p>}
     </div>}
   </section>;
 }
@@ -183,7 +185,7 @@ export default function StockPage() {
     <aside className="sidebar"><div className="sidebar-brand"><span className="brand-symbol">CH</span><div><b>Chrome Hearts</b><small>SHOP MONITOR</small></div></div><nav><a href="/dashboard">◎ Overview</a><a className="active" href="/stock">⌁ Stock History</a><a href="/notifications">⌁ Notifications</a><a href="/settings/telegram">◌ Telegram</a><a href="/account">⚙ Account</a></nav><div className="sidebar-bottom"><span className="live-dot"/> stock probe every 3 min<br/><small>numbered appearance history</small></div></aside>
     <section className="dashboard-main stock-main">
       <header className="topbar"><div><p className="eyebrow">INVENTORY / TIME SERIES</p><h1>Stock history</h1></div><span className="status-pill"><i/> {activeCount} ACTIVE</span></header>
-      <section className="stock-toolbar"><div><b>등장 번호별 옵션 재고 변화</b><p>상품 탭이 사라지면 종료하고, 같은 이름이 다시 떠도 새 상품처럼 별도 기록합니다.</p></div><div className="range-buttons">{[[24, "24시간"], [168, "7일"], [720, "30일"]].map(([value, label]) => <button key={value} className={hours === value ? "active" : ""} onClick={() => setHours(Number(value))}>{label}</button>)}</div></section>
+      <section className="stock-toolbar"><div><b>등장 번호별 옵션 재고 변화</b><p>품절 후에도 존재 여부를 확인합니다. 상품이 사라졌다 다시 등장하면 새 회차로 추적합니다.</p></div><div className="range-buttons">{[[24, "24시간"], [168, "7일"], [720, "30일"]].map(([value, label]) => <button key={value} className={hours === value ? "active" : ""} onClick={() => setHours(Number(value))}>{label}</button>)}</div></section>
       {error && <div className="stock-error">{error}</div>}
       {!data ? <div className="stock-loading"><span className="spinner"/> 재고 기록을 불러오는 중…</div> : <div className="stock-product-list">{data.products.length ? data.products.map(product => <StockChart key={product.tracking_key} product={product}/>) : <section className="panel stock-empty">아직 기록된 상품이 없습니다.</section>}</div>}
     </section>
