@@ -269,7 +269,7 @@ def test_manually_ignored_product_stays_inactive_on_disappearance(tmp_path: Path
     repo.close()
 
 
-def test_http_404_disables_full_probe_and_presence_check_reactivates(tmp_path: Path):
+def test_stock_404_waits_for_confirmed_presence_loss_then_reactivates(tmp_path: Path):
     repo = Repository(tmp_path / "monitor.db")
     client = GenericOptionClient()
     job_id = repo.schedule_stock_probe("MASTER", PRODUCT_URL, "Item", 180)
@@ -282,7 +282,11 @@ def test_http_404_disables_full_probe_and_presence_check_reactivates(tmp_path: P
             "UPDATE stock_probe_jobs SET status='SCHEDULED',next_run_at='2000-01-01T00:00:00+00:00' WHERE id=?",
             (job_id,),
         )
-    assert service.run_due_once()["result"] == "DISABLED"
+    assert service.run_due_once()["result"] == "FAILED"
+    job = repo.connection.execute("SELECT * FROM stock_probe_jobs WHERE id=?", (job_id,)).fetchone()
+    assert job["status"] == "FAILED"
+    # The presence scanner, rather than a quantity request, confirms loss.
+    repo.disable_stock_probe(product_key="MASTER")
     job = repo.connection.execute("SELECT * FROM stock_probe_jobs WHERE id=?", (job_id,)).fetchone()
     assert job["status"] == "DISABLED"
 

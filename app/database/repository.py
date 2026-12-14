@@ -199,6 +199,12 @@ class Repository:
         # A process can stop while a worker owns a job. Requeue it on the next
         # startup instead of leaving the product permanently stuck in RUNNING.
         self.connection.execute("UPDATE stock_probe_jobs SET status='PENDING' WHERE status='RUNNING'")
+        # Older builds only marked page elements/edges missing. Reconcile the
+        # global node without replaying historical disappearance alerts.
+        self.connection.execute("""UPDATE monitored_nodes AS n SET presence_state='MISSING'
+            WHERE n.node_type='PRODUCT' AND n.identity_key LIKE 'product:%'
+              AND EXISTS(SELECT 1 FROM monitored_edges e WHERE e.target_node_id=n.id AND e.edge_type='PRODUCT_LINK')
+              AND NOT EXISTS(SELECT 1 FROM monitored_edges e WHERE e.target_node_id=n.id AND e.edge_type='PRODUCT_LINK' AND e.presence_state<>'MISSING')""")
         self.connection.commit()
 
     @contextmanager
@@ -423,111 +429,75 @@ class Repository:
                     events.append({"event_type": "MENU_DISAPPEARED", "menu_identity": identity, "old": dict(row)})
         return events
 
+    def known_product_pages(self) -> list[str]:
+        rows = self.connection.execute(
+            "SELECT DISTINCT url FROM monitored_nodes WHERE node_type='PRODUCT' AND url IS NOT NULL"
+        ).fetchall()
+        return [row[0] for row in rows]
+
     def observe_page_elements(self, page_url: str, elements: list[ObservedElement], source: str,
                               confirmation_count: int = 2, page_type: str = "CATEGORY",
-                              emit_new: bool = True, notify_disappearances: bool = False) -> list[dict]:
-        # Product tabs are the monitoring boundary. Page controls and ordinary
-        # navigation links change whenever Chrome Hearts adjusts its UI and
-        # must not become inventory events or dashboard counts.
+                              emit_new: bool = True, notify_disappearances: bool = False,
+                              defer_missing: bool = False) -> list[dict]:
         elements = [element for element in elements if element.element_type == "PRODUCT"]
         now = utc_now()
-        page_identity = f"page:{page_url}"
         events: list[dict] = []
         with self.transaction() as con:
-            page = con.execute("SELECT * FROM monitored_nodes WHERE identity_key=?", (page_identity,)).fetchone()
-            if page is None:
-                cur = con.execute("INSERT INTO monitored_nodes(node_type,identity_key,name,url,first_seen_at,last_seen_at,last_normal_seen_at) VALUES(?,?,?,?,?,?,?)", (page_type, page_identity, page_url, page_url, now, now, now))
-                page_id = cur.lastrowid
-                previous = {}
-            else:
-                page_id = page["id"]
-                con.execute("UPDATE monitored_nodes SET node_type=?,last_seen_at=?,last_normal_seen_at=?,presence_state='VISIBLE',suspected_missing_count=0,observation_status='KNOWN' WHERE id=?", (page_type, now, now, page_id))
-                previous = {
-                    row["identity_key"]: row
-                    for row in con.execute(
-                        "SELECT * FROM monitored_elements WHERE page_node_id=? AND element_type='PRODUCT'",
-                        (page_id,),
-                    ).fetchall()
-                }
-            current = {element.identity_key: element for element in elements}
-            previous_edges = {
-                (row["target_node_id"], row["edge_type"]): row
-                for row in con.execute(
-                    "SELECT * FROM monitored_edges WHERE source_node_id=? AND edge_type='PRODUCT_LINK'",
-                    (page_id,),
-                ).fetchall()
-            }
-            current_edges: set[tuple[int, str]] = set()
-            product_nodes_seen_on_page: set[str] = set()
-            for identity, element in current.items():
+            page_id, _ = self._upsert_node_locked(con, page_type, f"page:{page_url}", page_url, page_url, now)
+            con.execute("UPDATE monitored_nodes SET presence_state='VISIBLE',observation_status='KNOWN' WHERE id=?", (page_id,))
+            previous = {row["identity_key"]: row for row in con.execute(
+                "SELECT * FROM monitored_elements WHERE page_node_id=? AND element_type='PRODUCT'", (page_id,))}
+            current_edges: set[int] = set()
+            current = set()
+            seen_products = set()
+            for element in elements:
+                identity = element.identity_key
+                current.add(identity)
+                extra = element.payload_extra or {}
+                product = extra.get("product") or {}
+                master_id = extra.get("master_product_id") or product.get("master_product_id") or product.get("product_id")
+                node_identity = f"product:{master_id or element.href}"
+                before = con.execute("SELECT * FROM monitored_nodes WHERE identity_key=?", (node_identity,)).fetchone()
+                old_edges = [] if before is None else con.execute(
+                    "SELECT presence_state FROM monitored_edges WHERE target_node_id=? AND edge_type='PRODUCT_LINK'", (before["id"],)).fetchall()
+                reappeared = before is not None and (
+                    before["presence_state"] == "MISSING" or
+                    (old_edges and all(edge[0] == "MISSING" for edge in old_edges)))
+                target_id, is_new = self._upsert_node_locked(con, "PRODUCT", node_identity, element.text, element.href, now)
+                episode = (int(before["appearance_episode"]) if before else 1) + int(bool(reappeared))
+                con.execute("UPDATE monitored_nodes SET presence_state='VISIBLE',appearance_episode=?,suspected_missing_count=0,last_reappeared_at=CASE WHEN ? THEN ? ELSE last_reappeared_at END,reappearance_count=reappearance_count+? WHERE id=?",
+                            (episode, bool(reappeared), now, int(bool(reappeared)), target_id))
+                self._upsert_edge_locked(con, page_id, target_id, "PRODUCT_LINK", now)
+                current_edges.add(target_id)
                 row = previous.get(identity)
-                # Products are globally keyed by URL so the same product found
-                # through a second category becomes a new path, not a new
-                # product. If one detail URL contains several purchase areas,
-                # include its validated Master Product ID so each area remains
-                # independently observable. Buttons remain page-scoped because
-                # identical labels on different pages are distinct controls.
-                if element.element_type == "PRODUCT" and element.href:
-                    product_data = (element.payload_extra or {}).get("product") or {}
-                    master_id = (element.payload_extra or {}).get("master_product_id") or product_data.get("master_product_id") or product_data.get("product_id")
-                    node_identity = f"product:{master_id}" if master_id else f"product:{element.href}"
-                    node_type = "PRODUCT"
-                    duplicate_product_on_page = node_identity in product_nodes_seen_on_page
-                    product_nodes_seen_on_page.add(node_identity)
-                elif element.element_type == "INTERNAL_LINK" and element.href:
-                    node_identity = f"link:{element.href}"
-                    node_type = "COLLECTION" if "collection" in element.href.casefold() else "UNKNOWN"
-                    duplicate_product_on_page = False
-                else:
-                    node_identity = f"button:{page_url}:{identity}"
-                    node_type = "INTERACTIVE_SECTION"
-                    duplicate_product_on_page = False
-                target_id, node_is_new = self._upsert_node_locked(con, node_type, node_identity,
-                                                                    element.text or identity, element.href, now)
-                edge_type = ("PRODUCT_LINK" if element.element_type == "PRODUCT" else
-                             "BUTTON_NAVIGATION" if element.element_type == "BUTTON" and element.href else
-                             "CONTENT_REVEAL" if element.element_type == "BUTTON" else "NAVIGATION_LINK")
-                self._upsert_edge_locked(con, int(page_id), target_id, edge_type, now)
-                current_edges.add((target_id, edge_type))
+                stock_status = extra.get("stock_status") or (
+                    "AVAILABLE" if product.get("available") is True else
+                    "SOLD_OUT" if product.get("available") is False else None)
                 if row is None:
-                    stock_status = (element.payload_extra or {}).get("stock_status")
-                    con.execute("INSERT INTO monitored_elements(page_node_id,element_type,identity_key,text,href,parent_section,action_type,aria_label,stock_status,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (page_id, element.element_type, identity, element.text, element.href, element.parent_section, element.action_type, element.aria_label, stock_status, now, now))
-                    if emit_new and element.payload_extra and element.payload_extra.get("revealed"):
-                        revealed_data = element.payload()
-                        self._record_event_locked(con, "NEW_REVEALED_CONTENT", identity, None, revealed_data, source)
-                        events.append({"event_type": "NEW_REVEALED_CONTENT", "menu_identity": identity, "new": revealed_data})
-                    if not emit_new:
-                        event_type = None
-                    elif element.element_type == "PRODUCT" and duplicate_product_on_page:
-                        event_type = None
-                    elif element.element_type == "PRODUCT" and not node_is_new and not duplicate_product_on_page:
-                        event_type = "NEW_PRODUCT_PATH"
-                    else:
-                        event_type = {"PRODUCT": "NEW_PRODUCT", "BUTTON": "NEW_BUTTON", "INTERNAL_LINK": "NEW_INTERNAL_LINK"}.get(element.element_type)
-                    if event_type:
-                        data = element.payload()
-                        data["node_identity"] = node_identity
-                        self._record_event_locked(con, event_type, identity, None, data, source)
-                        events.append({"event_type": event_type, "menu_identity": identity, "new": data})
-                    continue
-                if row["presence_state"] == "MISSING":
-                    stock_status = (element.payload_extra or {}).get("stock_status")
-                    con.execute("UPDATE monitored_elements SET text=?,href=?,aria_label=?,stock_status=?,last_seen_at=?,presence_state='VISIBLE',missing_count=0,appearance_episode=appearance_episode+1,reappearance_count=reappearance_count+1,observation_status='KNOWN' WHERE id=?", (element.text, element.href, element.aria_label, stock_status, now, row["id"]))
-                    event_type = {"PRODUCT": "PRODUCT_REAPPEARED", "BUTTON": "BUTTON_REAPPEARED", "INTERNAL_LINK": "LINK_REAPPEARED"}.get(element.element_type)
-                    if event_type:
-                        data = element.payload()
-                        self._record_event_locked(con, event_type, identity, dict(row), data, source)
-                        events.append({"event_type": event_type, "menu_identity": identity, "new": data})
+                    con.execute("INSERT INTO monitored_elements(page_node_id,element_type,identity_key,text,href,parent_section,action_type,aria_label,stock_status,first_seen_at,last_seen_at,appearance_episode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (page_id, "PRODUCT", identity, element.text, element.href, element.parent_section, element.action_type, element.aria_label, stock_status, now, now, episode))
                 else:
-                    stock_status = (element.payload_extra or {}).get("stock_status")
-                    con.execute("UPDATE monitored_elements SET text=?,href=?,aria_label=?,stock_status=?,last_seen_at=?,presence_state='VISIBLE',missing_count=0,observation_status='KNOWN' WHERE id=?", (element.text, element.href, element.aria_label, stock_status, now, row["id"]))
-                    if element.element_type == "PRODUCT" and row["stock_status"] == "SOLD_OUT" and stock_status == "AVAILABLE":
-                        data = element.payload()
-                        data["stock_status"] = stock_status
-                        self._record_event_locked(con, "RESTOCKED", identity, dict(row), data, source)
-                        events.append({"event_type": "RESTOCKED", "menu_identity": identity, "new": data})
-            for (target_id, edge_type), edge in previous_edges.items():
-                if (target_id, edge_type) in current_edges or edge["presence_state"] == "MISSING":
+                    con.execute("UPDATE monitored_elements SET text=?,href=?,aria_label=?,stock_status=?,last_seen_at=?,presence_state='VISIBLE',missing_count=0,appearance_episode=?,reappearance_count=reappearance_count+?,observation_status='KNOWN' WHERE id=?",
+                                (element.text, element.href, element.aria_label, stock_status, now, episode, int(bool(reappeared)), row["id"]))
+                event_type = None
+                if node_identity not in seen_products:
+                    if reappeared:
+                        event_type = "PRODUCT_REAPPEARED"
+                    elif is_new and emit_new:
+                        event_type = "NEW_PRODUCT"
+                    elif row is None and emit_new:
+                        event_type = "NEW_PRODUCT_PATH"
+                    elif row is not None and row["stock_status"] == "SOLD_OUT" and stock_status == "AVAILABLE":
+                        event_type = "RESTOCKED"
+                seen_products.add(node_identity)
+                if event_type:
+                    data = element.payload() | {"node_identity": node_identity, "appearance_episode": episode, "stock_status": stock_status}
+                    event_id = self._record_event_locked(con, event_type, node_identity, dict(before) if reappeared else None, data, source,
+                                                         notify=event_type != "NEW_PRODUCT_PATH")
+                    if event_id is not None:
+                        events.append({"event_type": event_type, "menu_identity": node_identity, "new": data})
+            for edge in con.execute("SELECT * FROM monitored_edges WHERE source_node_id=? AND edge_type='PRODUCT_LINK'", (page_id,)).fetchall():
+                if edge["target_node_id"] in current_edges or edge["presence_state"] == "MISSING":
                     continue
                 count = edge["missing_count"] + 1
                 state = "MISSING" if count >= confirmation_count else "SUSPECTED_MISSING"
@@ -538,11 +508,29 @@ class Repository:
                 count = row["missing_count"] + 1
                 state = "MISSING" if count >= confirmation_count else "SUSPECTED_MISSING"
                 con.execute("UPDATE monitored_elements SET presence_state=?,missing_count=?,observation_status='KNOWN' WHERE id=?", (state, count, row["id"]))
-                if state == "MISSING":
-                    event_type = {"PRODUCT": "PRODUCT_DISAPPEARED", "BUTTON": "BUTTON_DISAPPEARED", "INTERNAL_LINK": "LINK_DISAPPEARED"}.get(row["element_type"])
-                    if event_type:
-                        self._record_event_locked(con, event_type, identity, dict(row), None, source, notify=notify_disappearances)
-                        events.append({"event_type": event_type, "menu_identity": identity, "old": dict(row)})
+        if not defer_missing:
+            events.extend(self.finalize_product_absence(source, notify_disappearances))
+        return events
+
+    def finalize_product_absence(self, source: str, notify: bool = False) -> list[dict]:
+        """Only end a product after every known path confirms its absence.
+
+        The scanner calls this once after all pages in the round have been
+        observed, so a move between pages cannot create a false lifecycle.
+        """
+        events = []
+        with self.transaction() as con:
+            missing = con.execute("""SELECT n.* FROM monitored_nodes n
+                WHERE n.node_type='PRODUCT' AND n.identity_key LIKE 'product:%'
+                  AND n.presence_state<>'MISSING'
+                  AND EXISTS(SELECT 1 FROM monitored_edges e WHERE e.target_node_id=n.id AND e.edge_type='PRODUCT_LINK')
+                  AND NOT EXISTS(SELECT 1 FROM monitored_edges e WHERE e.target_node_id=n.id AND e.edge_type='PRODUCT_LINK' AND e.presence_state<>'MISSING')""").fetchall()
+            for row in missing:
+                old = dict(row) | {"element_type": "PRODUCT", "href": row["url"], "node_identity": row["identity_key"]}
+                con.execute("UPDATE monitored_nodes SET presence_state='MISSING',last_missing_at=? WHERE id=?", (utc_now(), row["id"]))
+                event_id = self._record_event_locked(con, "PRODUCT_DISAPPEARED", row["identity_key"], old, None, source, notify=notify)
+                if event_id is not None:
+                    events.append({"event_type": "PRODUCT_DISAPPEARED", "menu_identity": row["identity_key"], "old": old})
         return events
 
     def mark_success(self, etag: str | None, last_modified: str | None, next_check: str) -> None:
@@ -740,7 +728,7 @@ class Repository:
             ).fetchall()
             for row in rows:
                 next_check = (
-                    datetime.now(timezone.utc) + timedelta(seconds=max(30, int(row["interval_seconds"])))
+                    datetime.now(timezone.utc) + timedelta(seconds=max(900, int(row["interval_seconds"])))
                 ).isoformat(timespec="seconds")
                 con.execute(
                     """UPDATE stock_probe_jobs SET status='DISABLED',disabled_at=?,next_run_at=?,updated_at=?
@@ -780,7 +768,7 @@ class Repository:
             if job is None:
                 return
             next_check = (
-                datetime.now(timezone.utc) + timedelta(seconds=max(30, int(job["interval_seconds"])))
+                datetime.now(timezone.utc) + timedelta(seconds=max(900, int(job["interval_seconds"])))
             ).isoformat(timespec="seconds")
             con.execute(
                 """UPDATE stock_probe_jobs SET status='DISABLED',next_run_at=?,last_finished_at=?,
@@ -956,11 +944,12 @@ class Repository:
         hours = min(24 * 30, max(1, int(hours)))
         since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
         appearances = self.connection.execute(
-            """SELECT a.*,j.status AS job_status,j.interval_seconds,j.next_run_at,
+            """SELECT a.*,j.status AS job_status,j.last_error,j.interval_seconds,j.next_run_at,
                       j.last_finished_at,j.activation_episode AS current_appearance
                FROM stock_product_appearances a
                JOIN stock_probe_jobs j ON j.product_key=a.product_key
                WHERE (a.ended_at IS NULL AND j.status<>'IGNORED')
+                  OR (j.status<>'IGNORED' AND a.ended_at>=?)
                   OR EXISTS(
                        SELECT 1 FROM stock_observations o
                        WHERE o.product_key=a.product_key
@@ -969,7 +958,7 @@ class Repository:
                   )
                ORDER BY CASE WHEN a.ended_at IS NULL AND a.appearance_number=j.activation_episode THEN 0 ELSE 1 END,
                         a.started_at DESC""",
-            (since,),
+            (since, since),
         ).fetchall()
         products = []
         for appearance in appearances:
@@ -1022,6 +1011,7 @@ class Repository:
                 "interval_seconds": appearance["interval_seconds"],
                 "next_run_at": appearance["next_run_at"] if active else None,
                 "last_finished_at": last_observed_at,
+                "last_error": appearance["last_error"] if appearance["appearance_number"] == appearance["current_appearance"] else None,
                 "series": list(series.values()),
             })
         return {"hours": hours, "products": products}

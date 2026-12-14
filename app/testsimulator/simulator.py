@@ -104,7 +104,9 @@ class Simulator:
             repo = Repository(root / "test.db")
             page_url = "https://www.chromehearts.com/baccarat"
             pages = {page_url: self.fixture_dir / "page_category_baseline.html"}
-            page_fetcher = FixturePageFetcher(pages, default=self.fixture_dir / "page_category_baseline.html")
+            # Only the configured category contains this product. A fallback
+            # copy on every other category would correctly keep it present.
+            page_fetcher = FixturePageFetcher(pages, default=self.fixture_dir / "page_category_empty.html")
             scanner = PageScanService(page_fetcher, PageParser(), repo, "fixture-page-test")
             service = MonitorService(repo, FixtureMenuFetcher(self.fixture_dir / "baseline.html"), ShopParser(),
                                      self.notifier if send_telegram else TelegramNotifier(None, None), 300,

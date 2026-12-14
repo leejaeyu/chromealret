@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from bs4 import BeautifulSoup
 
 from app.database import Repository
 from app.models import MenuItem, ObservedElement
@@ -42,8 +43,9 @@ class PageScanService:
         self._last_detail_scan = 0.0
         self._known_detail_urls: set[str] = set()
         self._product_details_cache: dict[str, list[dict]] = {}
-        self._scan_product_keys: set[str] = set()
-        self._known_product_ids: set[str] = set()
+        self._visited_pages: set[str] = set()
+        self._detail_cursor = 0
+        self._category_urls_seen: set[str] = set()
 
     @staticmethod
     def _detail_page_url(url: str) -> str:
@@ -55,11 +57,13 @@ class PageScanService:
 
     def scan(self, items: Iterable[MenuItem], emit_new: bool = True) -> list[dict]:
         now = time.monotonic()
-        self._scan_product_keys = set()
+        self._product_details_cache.clear()
+        self._visited_pages.clear()
+        # Persisted targets survive restarts and remain eligible after a tab
+        # disappears. Rotate the bounded detail batch so no target starves.
+        self._known_detail_urls.update(self._detail_page_url(url) for url in self.repository.known_product_pages())
         category_due = self.category_interval_seconds is None or now - self._last_category_scan >= self.category_interval_seconds
         detail_due = self.detail_interval_seconds is None or now - self._last_detail_scan >= self.detail_interval_seconds
-        if not category_due and not detail_due:
-            return []
         category_urls = []
         seen: set[str] = set()
         for item in items:
@@ -71,9 +75,16 @@ class PageScanService:
                 break
 
         events: list[dict] = []
-        if category_due:
-            self._last_category_scan = now
+        new_urls = set(category_urls) - self._category_urls_seen
+        self._category_urls_seen = set(category_urls)
+        if not category_due and not detail_due and not new_urls:
+            return []
+        if category_due or new_urls:
+            if category_due:
+                self._last_category_scan = now
             for url in category_urls:
+                if not category_due and url not in new_urls:
+                    continue
                 parsed, page_events = self._scan_one(url, "CATEGORY", emit_new)
                 events.extend(page_events)
                 for element in parsed:
@@ -82,15 +93,21 @@ class PageScanService:
 
         if detail_due:
             self._last_detail_scan = now
-            for url in list(self._known_detail_urls)[: self.max_detail_pages]:
+            urls = sorted(self._known_detail_urls)
+            start = self._detail_cursor % len(urls) if urls else 0
+            batch = (urls[start:] + urls[:start])[:self.max_detail_pages]
+            self._detail_cursor += len(batch)
+            for url in batch:
                 _, page_events = self._scan_one(url, "PRODUCT", emit_new)
                 events.extend(page_events)
+        events.extend(self.repository.finalize_product_absence(self.source, self.notify_disappearances))
         return events
 
     def _scan_one(self, url: str, page_type: str, emit_new: bool):
         try:
             result = self.fetcher.fetch_url(url)
             if result.status_code != 200 or not result.html:
+                self.repository.mark_page_unknown(url, page_type)
                 return [], []
             # A SHOP item can point straight at a product detail page.  The
             # HTTP client follows redirects, so classify the final document
@@ -105,7 +122,20 @@ class PageScanService:
                 url = resolved_url
             elif effective_page_type == "PRODUCT":
                 page_kind = "DETAIL"
+            page_key = self._detail_page_url(url)
+            if page_key in self._visited_pages:
+                return [], []
+            self._visited_pages.add(page_key)
+            # Parse current HTML, never a process-lifetime cached product.
+            self._product_details_cache[url] = [
+                product for product in self.parser.extract_product_details_many(result.html, resolved_url)
+                if product.get("name") and product.get("product_id")
+            ]
             elements = self.parser.scan(result.html, url)
+            if effective_page_type == "CATEGORY" and page_kind == "PAGE":
+                soup = BeautifulSoup(result.html, "html.parser")
+                if not soup.select_one(".product-grid, .search-results, .no-results-message, section[aria-label='Featured products']"):
+                    raise PageParseError("category response has no trustworthy product listing")
             # A product detail page may contain recommendation links. The
             # purchase areas for the current page are added from validated
             # roots below; recommendation links must not create duplicate
@@ -135,8 +165,6 @@ class PageScanService:
                         extra["discovered_href"] = element.href
                         extra["final_url"] = final_url
                         extra["page_kind"] = page_kind
-                        self._scan_product_keys.add(master_id)
-                        self._known_product_ids.add(master_id)
                         enriched.append(replace(
                             element,
                             identity_key=f"{element.identity_key}|product:{master_id}",
@@ -174,6 +202,12 @@ class PageScanService:
                 if details is None:
                     details = self._load_product_details_many(url)
                     self._product_details_cache[url] = details
+                if not details and not (
+                    urlsplit(resolved_url).path in {"", "/"}
+                    and urlsplit(url).path not in {"", "/"}
+                    and urlsplit(resolved_url).hostname == urlsplit(url).hostname
+                ):
+                    raise PageParseError("detail page has no validated product roots")
                 observed_ids = {
                     str((element.payload_extra or {}).get("master_product_id") or "")
                     for element in elements if element.element_type == "PRODUCT"
@@ -182,13 +216,7 @@ class PageScanService:
                     master_id = str(product.get("master_product_id") or product.get("product_id") or position)
                     if master_id in observed_ids:
                         continue
-                    if master_id in self._known_product_ids:
-                        continue
                     final_url = product.get("url") or url
-                    if master_id in self._scan_product_keys:
-                        continue
-                    self._scan_product_keys.add(master_id)
-                    self._known_product_ids.add(master_id)
                     elements.append(ObservedElement(
                         page_url=url,
                         element_type="PRODUCT",
@@ -220,9 +248,26 @@ class PageScanService:
                 url, elements, self.source, self.confirmation_count, page_type=effective_page_type,
                 emit_new=emit_new,
                 notify_disappearances=self.notify_disappearances,
+                defer_missing=True,
             )
+            logger.info("page observation url=%s final_url=%s kind=%s products=%d events=%s",
+                        url, resolved_url, page_kind,
+                        sum(e.element_type == "PRODUCT" for e in elements),
+                        [event["event_type"] for event in events])
             return elements, events
         except Exception as exc:
+            # A definitive missing detail response counts once per scan;
+            # blocked/partial/unparseable responses remain UNKNOWN.
+            if page_type == "PRODUCT" and any(code in str(exc) for code in ("HTTP 404", "HTTP 410")):
+                key = self._detail_page_url(url)
+                if key not in self._visited_pages:
+                    self._visited_pages.add(key)
+                    events = self.repository.observe_page_elements(
+                        url, [], self.source, self.confirmation_count, page_type="PRODUCT",
+                        notify_disappearances=self.notify_disappearances, defer_missing=True,
+                    )
+                    logger.info("page observation absent url=%s reason=%s", url, exc)
+                    return [], events
             self.repository.mark_page_unknown(url, page_type)
             logger.warning("page scan skipped url=%s error=%s", url, exc)
             return [], []
@@ -234,7 +279,8 @@ class PageScanService:
                 return []
             final_url = getattr(result, "final_url", None) or url
             details = self.parser.extract_product_details_many(result.html, final_url)
-            return [product for product in details if product.get("name") and product.get("available")]
+            # Sold-out is an inventory state, not proof of disappearance.
+            return [product for product in details if product.get("name") and product.get("product_id")]
         except Exception as exc:
             logger.debug("product detail enrichment skipped url=%s error=%s", url, exc)
             return []
