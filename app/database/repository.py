@@ -452,6 +452,10 @@ class Repository:
             seen_products = set()
             for element in elements:
                 identity = element.identity_key
+                # A duplicate DOM observation must not roll back this page's
+                # other products (the previous map predates this transaction).
+                if identity in current:
+                    continue
                 current.add(identity)
                 extra = element.payload_extra or {}
                 product = extra.get("product") or {}

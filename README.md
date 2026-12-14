@@ -18,7 +18,20 @@ Chrome Hearts 공식 홈페이지의 서버 렌더링 SHOP 내비게이션을 �
 
 주요 설정은 `MISSING_CONFIRMATION_COUNT=2`, `CATEGORY_CHECK_INTERVAL_SECONDS=900`, `DETAIL_CHECK_INTERVAL_SECONDS=3600`입니다. 삭제 이벤트도 Telegram으로 받고 싶을 때만 `NOTIFY_DISAPPEARANCES=1`을 켭니다(기본값은 DB 기록만). Django 화면의 간격 저장은 SHOP 주기와 페이지별 주기를 SQLite 설정에 보존합니다. 상태 변경 이벤트는 Telegram outbox와 분리되어 전송 실패 후에도 유실되지 않습니다.
 
-## 회원별 Telegram 연결
+## 복수 상품 페이지의 재고 감시
+
+Silichrome처럼 한 상세 URL에 구매 영역이 여러 개 있는 경우, 바깥 상품 묶음은
+제외하고 각 상품을 별도로 등록합니다. 같은 상품 영역이 중복 렌더링되어도 DB 저장과
+발견 이벤트는 중복되지 않습니다. 재고 조회는 해당 구매 영역의 `Product-Variation`
+URL에 한정하며, 응답의 `masterProductId`가 다른 상품이면 측정을 중단합니다.
+다른 상품의 캐시된 조회 URL도 재사용하지 않습니다.
+
+수량은 읽기 전용 API의 가능/불가능 경계를 확인한 값입니다. 상한 1,000까지 가능하면
+`LOWER_BOUND`(1,000 이상)로 기록하며, 정확한 총재고 1,000개라고 단정하지 않습니다.
+장바구니 추가·결제 요청은 재고 측정에 사용하지 않습니다.
+실제 관측 구조와 회귀 검증은 `tests/test_multi_product_stock.py`에 있습니다.
+
+## 회원별 Telegram 연결 절차
 
 일반 회원은 `/register`에서 가입 신청을 하고 관리자 승인 후 로그인합니다. `/settings/telegram`의 2단계 마법사는 다음 흐름으로 동작합니다.
 

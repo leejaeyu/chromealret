@@ -79,6 +79,22 @@ The backend migration runs when the container starts. If a deployment changes da
 schema or persistent data, back up `/opt/chromeheart/data/` first and verify the backup
 before restarting the services.
 
+For a backend-only patch, compare the deployed source with the local committed tree
+first. Reconcile any server-only fixes locally rather than overwriting them. Create
+consistent backups of both SQLite databases with the SQLite backup API (copying just
+the `.db` file while WAL is active is not sufficient), and preserve the server's secret
+key and environment files. Transfer an explicit allowlist of committed source paths;
+do not replace runtime data, Compose overrides, or frontend files for a backend fix.
+Build with `docker compose build backend`, then restart only that service using
+`docker compose up -d --no-deps backend`. Keep the previous image and source archive
+until live health and real product observations are verified. Record the deployed
+commit independently: this server's Git working tree is not a clean clone of origin.
+
+For multi-product inventory fixes, verify each `stock_probe_jobs.product_key` has only
+its own `stock_observations.variant_id`, and check for page-scan UNIQUE constraint
+errors. Existing failed pages should recover through the normal scanner; do not clear
+snapshots, connections, or notification history to force rediscovery.
+
 ### 4. Verify after deployment
 
 The expected production URL is [http://130.94.29.233:3000/login](http://130.94.29.233:3000/login).

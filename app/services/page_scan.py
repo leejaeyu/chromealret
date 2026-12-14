@@ -216,6 +216,7 @@ class PageScanService:
                     master_id = str(product.get("master_product_id") or product.get("product_id") or position)
                     if master_id in observed_ids:
                         continue
+                    observed_ids.add(master_id)
                     final_url = product.get("url") or url
                     elements.append(ObservedElement(
                         page_url=url,

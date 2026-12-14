@@ -152,15 +152,21 @@ class StockProbeService:
             self.repository.start_new_stock_appearance(job["id"])
             events = []
             if found:
-                product = next(p for p in details if str(p.get("master_product_id") or p.get("product_id")) == str(job["product_key"]))
                 url = str(job["product_url"])
-                element = ObservedElement(
-                    url, "PRODUCT", f"product-detail:{url}|product:{job['product_key']}",
-                    product.get("name") or job["product_key"], url,
-                    "PRODUCT_DETAIL", "PAGE_NAVIGATION", "PRODUCT",
-                    payload_extra={"product": product, "master_product_id": job["product_key"], "page_kind": "DETAIL"},
-                )
-                events = self.repository.observe_page_elements(url, [element], "stock-presence")
+                elements = []
+                for product in details:
+                    key = str(product.get("master_product_id") or product.get("product_id") or "")
+                    if not key:
+                        continue
+                    elements.append(ObservedElement(
+                        url, "PRODUCT", f"product-detail:{url}|product:{key}",
+                        product.get("name") or key, url,
+                        "PRODUCT_DETAIL", "PAGE_NAVIGATION", "PRODUCT",
+                        payload_extra={"product": product, "master_product_id": key, "page_kind": "DETAIL"},
+                    ))
+                # This is a full-page observation; omitting siblings would
+                # incorrectly count them as missing on each presence check.
+                events = self.repository.observe_page_elements(url, elements, "stock-presence", page_type="PRODUCT")
             return {"result": "NEW_APPEARANCE", "job_id": job["id"], "events": events}
         except StockProbeError as exc:
             if exc.circuit_seconds:
@@ -176,11 +182,13 @@ class StockProbeService:
         if not self._is_product_url(product_url):
             raise StockProbeError("INVALID_PRODUCT_URL", product_url)
         html = self._get_text(product_url)
-        seeds = self._variation_urls_from_html(html, product_url)
+        scoped_html = self._product_html(html, product_url, str(job["product_key"]))
+        seeds = self._variation_urls_from_html(scoped_html, product_url)
+        allowed_pids = {str(job["product_key"])} | {self._request_pid(url) for url in seeds}
         # Simple/one-size products have no swatch URLs. Derive the read-only
         # sibling route only from this page's own SFCC cart endpoint and PID.
         if not seeds:
-            soup = BeautifulSoup(html, "html.parser")
+            soup = BeautifulSoup(scoped_html, "html.parser")
             root = soup.select_one(".product-detail[data-pid]")
             cart = soup.select_one("input.add-to-cart-url[value]")
             if root and str(root.get("data-pid")) == str(job["product_key"]) and cart:
@@ -191,7 +199,7 @@ class StockProbeService:
                         parts.path.removesuffix("/Cart-AddProduct") + self.VARIATION_PATH_SUFFIX,
                         urlencode({"pid": job["product_key"]}), "")))
         for variant in self.repository.stock_variants(job["product_key"]):
-            if self._is_variation_url(variant["probe_url"]):
+            if self._is_variation_url(variant["probe_url"]) and self._request_pid(variant["probe_url"]) in allowed_pids:
                 seeds.append(variant["probe_url"])
         if not seeds:
             raise StockProbeError("NO_VARIATION_URL", "product page did not expose Product-Variation URLs")
@@ -210,7 +218,12 @@ class StockProbeService:
             seen_urls.add(identity)
             payload = self._get_json(url)
             product = self._product(payload)
+            master_id = str(product.get("masterProductId") or "")
+            if master_id and master_id not in allowed_pids:
+                raise StockProbeError("PRODUCT_MISMATCH", "response belongs to another product family")
             for linked_url in self._variation_urls_from_product(product, product_url):
+                if self._request_pid(linked_url) not in allowed_pids:
+                    continue
                 linked_identity = self._canonical_request_url(linked_url)
                 if linked_identity not in seen_urls:
                     queue.append(self._quantity_url(linked_url, 1))
@@ -237,6 +250,32 @@ class StockProbeService:
             for variant_id, variant in variants.items()
         ]
         return list(variants.values()), observations
+
+    @staticmethod
+    def _request_pid(url: str) -> str:
+        return dict(parse_qsl(urlsplit(url).query)).get("pid", "")
+
+    def _product_html(self, html: str, page_url: str, product_key: str) -> str:
+        """Scope options to an observed purchase root, never the whole set."""
+        roots = PageParser().product_purchase_roots(html)
+        for root in roots:
+            ids = {str(root.get("data-pid") or "")}
+            ids.update(str(node.get("data-pid") or "") for node in root.select("[data-pid][data-name]"))
+            seeds = self._variation_urls_from_html(str(root), page_url)
+            ids.update(self._request_pid(url) for url in seeds)
+            if product_key in ids:
+                return str(root)
+        if roots:
+            raise StockProbeError("PRODUCT_NOT_CONFIRMED", "target purchase area is absent from the page")
+        # Legacy markup without purchase roots is usable only for explicitly
+        # matching PIDs; unrelated recommendations/cached URLs are not seeds.
+        soup = BeautifulSoup(html, "html.parser")
+        for node in soup.select("[data-defaultvariant-url], [data-url], [data-pdpurl]"):
+            for attribute in ("data-defaultvariant-url", "data-url", "data-pdpurl"):
+                raw = str(node.get(attribute) or "")
+                if raw and self._request_pid(urljoin(page_url, raw)) != product_key:
+                    del node[attribute]
+        return str(soup)
 
     def _probe_variant(self, variant: dict, first_product: dict | None) -> dict:
         variant_id = variant["variant_id"]

@@ -90,16 +90,16 @@ class PageParser:
             raise PageParseError("page has no trustworthy content container")
         return elements
 
-    def extract_product_details_many(self, html: str, page_url: str) -> list[dict]:
-        """Extract every independent purchase area present in a page.
+    def product_purchase_roots(self, html: str) -> list[Tag]:
+        """Return isolated purchase areas, not their shared product-set wrapper.
 
-        Chrome Hearts detail pages expose a ``.product-detail[data-pid]``
-        root.  Category pages use the same product metadata inside each card.
-        We resolve roots from the observed ``data-pid``/add-to-cart DOM rather
-        than assuming a page contains one product.
+        A parent with its own metadata is still a product, but must not inherit
+        the metadata/options of a nested purchase area. Keep this selection
+        shared by discovery and stock probing so they agree on product scope.
         """
         soup = BeautifulSoup(html or "", "html.parser")
-        roots: list[Tag] = list(soup.select(".product-detail[data-pid], .product[data-pid]"))
+        selector = ".product-detail[data-pid], .product[data-pid]"
+        roots: list[Tag] = list(soup.select(selector))
         if not roots:
             for metadata in soup.select("[data-pid][data-name]"):
                 root = metadata
@@ -112,18 +112,34 @@ class PageParser:
                         root = parent
                         break
                 roots.append(root)
-        unique_roots: list[Tag] = []
-        seen: set[tuple[str, str]] = set()
+        isolated: list[Tag] = []
         for root in roots:
-            identity = (str(root.get("data-pid") or ""), str(root.get("data-name") or ""))
-            if identity in seen:
-                continue
-            seen.add(identity)
-            unique_roots.append(root)
-        if not unique_roots:
+            if root.select(selector):
+                root = BeautifulSoup(str(root), "html.parser").find()
+                # Reverse order keeps nested nodes valid until removed.
+                for child in reversed(root.select(selector)):
+                    child.decompose()
+                if not root.get("data-name") and not root.select_one("[data-pid][data-name]"):
+                    continue
+            isolated.append(root)
+        return isolated
+
+    def extract_product_details_many(self, html: str, page_url: str) -> list[dict]:
+        """Extract each independent product once, even if rendered twice."""
+        roots = self.product_purchase_roots(html)
+        if not roots:
             details = self.extract_product_details(html, page_url)
             return [details] if details.get("product_id") or details.get("name") else []
-        return [self.extract_product_details(str(root), page_url) for root in unique_roots]
+        products: list[dict] = []
+        seen: set[str] = set()
+        for root in roots:
+            details = self.extract_product_details(str(root), page_url)
+            identity = str(details.get("product_id") or root.get("data-pid") or "")
+            if identity and identity in seen:
+                continue
+            seen.add(identity)
+            products.append(details)
+        return products
 
     def extract_product_details(self, html: str, page_url: str) -> dict:
         """Extract product/option data used by the Telegram cart flow.
